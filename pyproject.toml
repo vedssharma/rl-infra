@@ -1,0 +1,41 @@
+[project]
+name = "rl-infra"
+version = "0.1.0"
+requires-python = ">=3.13"
+dependencies = [
+    "infragym",
+    "verifiers>=0.5.1,<0.6",
+]
+
+[dependency-groups]
+dev = [
+    "pyright>=1.1.414",
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+    "ruff>=0.17.7",
+]
+
+[tool.uv.workspace]
+members = ["environments/infragym"]
+
+[tool.uv.sources]
+infragym = { workspace = true }
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["environments"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py313"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM", "RUF"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["infragym"]
+
+[tool.pyright]
+include = ["environments"]
+pythonVersion = "3.13"
