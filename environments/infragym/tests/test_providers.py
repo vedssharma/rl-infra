@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from infragym import scoring
+from infragym import verifier
 from infragym.sim import perf
 from infragym.sim.catalog import DAYTONA_USD_PER_GIB_DISK_HOUR, GPUS
 from infragym.sim.providers import cloud, daytona, modal, vercel
@@ -45,7 +45,7 @@ def test_load_test_needs_a_running_app():
     app = modal.deploy(world, app_name="a", model=QWEN7, gpu="A10")
     with pytest.raises(CloudError) as e:
         cloud.load_test(world, endpoint=app["endpoint"], rps=1)
-    assert e.value.code == "unavailable"
+    assert e.value.code == "not_ready"
     with pytest.raises(CloudError) as e:
         cloud.load_test(world, endpoint="https://nowhere", rps=1)
     assert e.value.code == "not_found"
@@ -192,7 +192,7 @@ def test_serve_slo_checks_catch_wrong_answers():
     spec = serve_slo.generate("train", 3)
     opt = serve_slo.solve(spec).config
 
-    def attempt(**overrides) -> scoring.CheckReport:
+    def attempt(**overrides) -> verifier.VerifierReport:
         world = spec.build_world()
         kw = {
             "app_name": "s",
@@ -205,13 +205,13 @@ def test_serve_slo_checks_catch_wrong_answers():
         app = modal.deploy(world, **kw)
         until(world, "s", ResourceStatus.RUNNING, step=60)
         cloud.submit(world, endpoint=app["endpoint"])
-        return scoring.check(spec, world)
+        return verifier.verify(spec, world)
 
-    assert attempt().success
+    assert attempt().outcome
     starved = attempt(concurrency=1, max_containers=1)
-    assert starved.correct and not starved.performance_ok
+    assert starved.correct and not starved.slo_ok
     warm = attempt(min_containers=16, max_containers=16)
-    assert warm.performance_ok and not warm.cost_ok
+    assert warm.slo_ok and not warm.cost_ok
     other = next(m for m in serve_slo.MODEL_POOL if m != spec.model)
     assert not attempt(model=other, quantization="int4", gpu="H100").correct
 
@@ -234,9 +234,9 @@ def test_batch_job_checks_catch_late_and_wrong_jobs():
     )
     until_done(world, job["id"])
     cloud.submit(world, job_id=job["id"])
-    report = scoring.check(spec, world)
-    assert report.correct and not (report.performance_ok and report.cost_ok)
+    report = verifier.verify(spec, world)
+    assert report.correct and not (report.slo_ok and report.cost_ok)
 
     world = spec.build_world()
     cloud.submit(world, job_id="job-nope")
-    assert not scoring.check(spec, world).correct
+    assert not verifier.verify(spec, world).correct

@@ -18,7 +18,7 @@ from typing import Any
 
 import verifiers.v1 as vf
 
-from infragym.sim.providers import cloud, daytona, modal, vercel
+from infragym.sim.providers import cloud, daytona, finetune, modal, vercel
 from infragym.sim.world import CloudError, World
 
 
@@ -132,8 +132,47 @@ class InfraToolset(vf.Toolset[vf.ToolsetConfig, InfraState]):
 
     @vf.tool(name="modal_quote")
     async def modal_quote(self, gpu: str, hours: float = 1.0) -> dict[str, Any]:
-        """Price, memory and fp8 support for one GPU type, per container."""
+        """Price, memory, bf16 TFLOPS and fp8 support for one GPU type, per GPU."""
         return self._call(modal.quote, gpu=gpu, hours=hours)
+
+    @vf.tool(name="modal_run_finetune")
+    async def modal_run_finetune(
+        self,
+        job_name: str,
+        model: str,
+        dataset: str,
+        gpu: str,
+        method: str = "lora",
+        epochs: int = 1,
+        gpu_count: int = 1,
+        checkpoint_every_minutes: int = 0,
+        timeout_minutes: int = 60,
+        resume_from: str | None = None,
+    ) -> dict[str, Any]:
+        """Start a fine-tuning job. method: lora, qlora (4-bit base) or full. gpu_count: 1, 2, 4
+        or 8 GPUs in one container. The job is killed after timeout_minutes (1-1440) from container
+        start. GPU containers can be preempted. With checkpoint_every_minutes > 0 the job saves
+        progress periodically, and a new job with resume_from=<interrupted job id> continues from
+        its last checkpoint (same model, dataset, method and epochs). Bills every GPU from
+        container start until the job ends."""
+        return self._call(
+            finetune.run_finetune,
+            job_name=job_name,
+            model=model,
+            dataset=dataset,
+            gpu=gpu,
+            method=method,
+            epochs=epochs,
+            gpu_count=gpu_count,
+            checkpoint_every_minutes=checkpoint_every_minutes,
+            timeout_minutes=timeout_minutes,
+            resume_from=resume_from,
+        )
+
+    @vf.tool(name="modal_list_datasets")
+    async def modal_list_datasets(self) -> dict[str, Any]:
+        """List the fine-tuning datasets available to this workspace, with tokens per epoch."""
+        return self._call(finetune.list_datasets)
 
     # -- Daytona-like: sandboxes ---------------------------------------------------------------
 
@@ -142,7 +181,9 @@ class InfraToolset(vf.Toolset[vf.ToolsetConfig, InfraState]):
         self, name: str, cpu: int = 1, memory_gb: int = 2, disk_gb: int = 10, auto_stop_minutes: int = 15
     ) -> dict[str, Any]:
         """Create a CPU sandbox. Billed for vCPU, RAM and disk while started; a stopped sandbox
-        still bills for its disk until deleted. auto_stop_minutes=0 never auto-stops."""
+        still bills for its disk until deleted. The sandbox auto-stops after auto_stop_minutes
+        without API activity on it (exec or get calls; processes running inside do not count),
+        which kills its processes; 0 never auto-stops."""
         return self._call(
             daytona.create_sandbox,
             name=name,
@@ -151,6 +192,15 @@ class InfraToolset(vf.Toolset[vf.ToolsetConfig, InfraState]):
             disk_gb=disk_gb,
             auto_stop_minutes=auto_stop_minutes,
         )
+
+    @vf.tool(name="daytona_exec")
+    async def daytona_exec(self, sandbox: str, command: str, timeout_s: float = 60) -> dict[str, Any]:
+        """Run a shell command in a started sandbox (cwd /home/daytona) and return its exit code
+        and output. timeout_s is 1-600; a foreground command that runs longer is killed. End the
+        command with & (e.g. `nohup CMD > out.log 2>&1 &`) to run it in the background, then poll.
+        A minimal shell: cd, &&, git clone, pip install -r, make, python, cat, tail, ls, ps, kill,
+        nproc, free, sleep, echo, pwd."""
+        return self._call(daytona.exec_command, sandbox=sandbox, command=command, timeout_s=timeout_s)
 
     @vf.tool(name="daytona_get_sandbox")
     async def daytona_get_sandbox(self, sandbox: str) -> dict[str, Any]:
@@ -221,11 +271,21 @@ class InfraToolset(vf.Toolset[vf.ToolsetConfig, InfraState]):
 
     @vf.tool(name="cloud_load_test")
     async def cloud_load_test(
-        self, endpoint: str, rps: float, duration_s: float = 120, prompt_tokens: int = 512, output_tokens: int = 128
+        self,
+        endpoint: str,
+        rps: float,
+        duration_s: float = 120,
+        prompt_tokens: int = 512,
+        output_tokens: int = 128,
+        peak_rps: float | None = None,
+        burst_s: float = 300,
+        period_s: float = 1800,
     ) -> dict[str, Any]:
-        """Send steady traffic to a serving endpoint for duration_s (30-600) simulated seconds and
-        report p50/p95/p99 latency, error rate, containers used and the steady-state cost per hour.
-        The containers the traffic needs bill for the length of the test."""
+        """Send traffic to a serving endpoint and report p50/p95/p99 latency, error rate, containers
+        used and cost per hour. Steady mode: rps for duration_s (30-600) simulated seconds. Burst
+        mode (set peak_rps): one full cycle of period_s seconds at a baseline of rps, with a burst to
+        peak_rps lasting burst_s, cold starts included. The containers the traffic needs bill for
+        the length of the test."""
         return self._call(
             cloud.load_test,
             endpoint=endpoint,
@@ -233,6 +293,9 @@ class InfraToolset(vf.Toolset[vf.ToolsetConfig, InfraState]):
             duration_s=duration_s,
             prompt_tokens=prompt_tokens,
             output_tokens=output_tokens,
+            peak_rps=peak_rps,
+            burst_s=burst_s,
+            period_s=period_s,
         )
 
     @vf.tool(name="cloud_list_resources")
@@ -247,11 +310,19 @@ class InfraToolset(vf.Toolset[vf.ToolsetConfig, InfraState]):
 
     @vf.tool(name="cloud_submit")
     async def cloud_submit(
-        self, endpoint: str | None = None, job_id: str | None = None, infeasible: bool = False, notes: str = ""
+        self,
+        endpoint: str | None = None,
+        job_id: str | None = None,
+        result: str | None = None,
+        infeasible: bool = False,
+        notes: str = "",
     ) -> dict[str, Any]:
-        """Submit the final answer and end the episode: the serving endpoint URL, or the batch
-        job id, or infeasible=true if the task cannot be done. Call exactly once, when finished."""
-        return self._call(cloud.submit, endpoint=endpoint, job_id=job_id, infeasible=infeasible, notes=notes)
+        """Submit the final answer and end the episode: a serving endpoint URL, a job id, a
+        result value the task asks you to report, or infeasible=true (with the reason in notes)
+        if the task cannot be done. Give exactly one. Call once, when finished."""
+        return self._call(
+            cloud.submit, endpoint=endpoint, job_id=job_id, result=result, infeasible=infeasible, notes=notes
+        )
 
 
 if __name__ == "__main__":

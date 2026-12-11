@@ -4,7 +4,9 @@ Lifecycle: create -> started (billed for vCPU + RAM + disk) -> stopped (still bi
 -> deleted. A started sandbox auto-stops after `auto_stop_minutes` (0 = never). Stopping is not
 cleanup: only delete removes a sandbox and its disk bill.
 
-Command execution inside sandboxes arrives with the `sandbox_eval` family in M2.
+`exec` runs commands in a started sandbox through a small simulated shell (`shell.py`). Auto-stop
+counts API activity on the sandbox (exec, get, start), not processes running inside it, and
+stopping a sandbox kills its processes.
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ from infragym.sim.catalog import (
     DAYTONA_USD_PER_GIB_RAM_HOUR,
     DAYTONA_USD_PER_VCPU_HOUR,
 )
+from infragym.sim.providers import shell
 from infragym.sim.world import CloudError, DaytonaSandboxConfig, Resource, ResourceStatus, Transition, World
 
 _NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
@@ -54,24 +57,42 @@ def view(r: Resource) -> dict[str, Any]:
     }
 
 
+def _auto_stop(r: Resource, c: DaytonaSandboxConfig, from_s: float) -> Transition | None:
+    if not c.auto_stop_minutes:
+        c.auto_stop_at_s = None
+        return None
+    c.auto_stop_at_s = from_s + c.auto_stop_minutes * 60
+    return Transition(
+        at_s=c.auto_stop_at_s,
+        to=ResourceStatus.IDLE,
+        log=f"auto-stopped after {c.auto_stop_minutes} minutes without activity",
+    )
+
+
 def _schedule_start(world: World, r: Resource, c: DaytonaSandboxConfig) -> None:
     started = world.now_s + world.uniform("daytona/start", *_START_S)
+    c.down_at_s = None
     r.transitions = [Transition(at_s=started, to=ResourceStatus.RUNNING, log="sandbox started")]
-    if c.auto_stop_minutes:
-        r.transitions.append(
-            Transition(
-                at_s=started + c.auto_stop_minutes * 60,
-                to=ResourceStatus.IDLE,
-                log=f"auto-stopped after {c.auto_stop_minutes} idle minutes",
-            )
-        )
+    stop = _auto_stop(r, c, started)
+    if stop is not None:
+        r.transitions.append(stop)
+
+
+def _touch(world: World, r: Resource) -> None:
+    """API activity: settle processes, and push auto-stop back if the sandbox is started."""
+    c = r.config
+    assert isinstance(c, DaytonaSandboxConfig)
+    shell.reap(world, r)
+    if r.status is ResourceStatus.RUNNING:
+        stop = _auto_stop(r, c, world.now_s)
+        r.transitions = [stop] if stop is not None else []
 
 
 def create_sandbox(
     world: World, *, name: str, cpu: int = 1, memory_gb: int = 2, disk_gb: int = 10, auto_stop_minutes: int = 15
 ) -> dict[str, Any]:
     sizes = {"cpu": cpu, "memory_gb": memory_gb, "disk_gb": disk_gb, "auto_stop_minutes": auto_stop_minutes}
-    with world.action("daytona.create_sandbox", {"name": name, **sizes}, _API_LATENCY) as event:
+    with world.action("daytona.create_sandbox", {"name": name, **sizes}, _API_LATENCY, faultable=True) as event:
         if not _NAME.match(name):
             raise CloudError("invalid_argument", "name must be 1-40 chars of a-z, 0-9 and '-', starting alphanumeric")
         if world.name_taken("daytona", name):
@@ -102,7 +123,23 @@ def get_sandbox(world: World, *, sandbox: str) -> dict[str, Any]:
     with world.action("daytona.get_sandbox", {"sandbox": sandbox}, _API_LATENCY) as event:
         r = world.find(sandbox, "daytona")
         event.resource_ids.append(r.id)
+        _touch(world, r)
         return {"ok": True, **view(r)}
+
+
+def exec_command(world: World, *, sandbox: str, command: str, timeout_s: float = 60) -> dict[str, Any]:
+    """Run a shell command in a started sandbox (see shell.py for what the shell supports)."""
+    args = {"sandbox": sandbox, "command": command, "timeout_s": timeout_s}
+    with world.action("daytona.exec", args, (0.2, 0.8)) as event:
+        r = world.find(sandbox, "daytona")
+        event.resource_ids.append(r.id)
+        if not 1 <= timeout_s <= shell.MAX_EXEC_TIMEOUT_S:
+            raise CloudError("invalid_argument", f"timeout_s must be 1..{shell.MAX_EXEC_TIMEOUT_S}")
+        _touch(world, r)
+        shell.require_started(r)
+        result = shell.execute(world, r, command, timeout_s)
+        _touch(world, r)
+        return {"ok": True, **result}
 
 
 def list_sandboxes(world: World) -> dict[str, Any]:
@@ -117,18 +154,21 @@ def stop_sandbox(world: World, *, sandbox: str) -> dict[str, Any]:
         event.resource_ids.append(r.id)
         if r.status not in (ResourceStatus.DEPLOYING, ResourceStatus.RUNNING):
             raise CloudError("failed_precondition", f"sandbox is {_STATUS[r.status]}")
+        shell.reap(world, r)
         world.set_status(r, ResourceStatus.IDLE, "stopped (disk retained and billed)")
+        shell.mark_down(world, r, world.now_s)
         return {"ok": True, **view(r)}
 
 
 def start_sandbox(world: World, *, sandbox: str) -> dict[str, Any]:
-    with world.action("daytona.start_sandbox", {"sandbox": sandbox}, _API_LATENCY) as event:
+    with world.action("daytona.start_sandbox", {"sandbox": sandbox}, _API_LATENCY, faultable=True) as event:
         r = world.find(sandbox, "daytona")
         event.resource_ids.append(r.id)
         if r.status is not ResourceStatus.IDLE:
             raise CloudError("failed_precondition", f"sandbox is {_STATUS[r.status]}; only stopped sandboxes start")
         c = r.config
         assert isinstance(c, DaytonaSandboxConfig)
+        shell.reap(world, r)
         world.set_status(r, ResourceStatus.DEPLOYING, "starting")
         _schedule_start(world, r, c)
         return {"ok": True, **view(r)}
@@ -140,6 +180,10 @@ def delete_sandbox(world: World, *, sandbox: str) -> dict[str, Any]:
         event.resource_ids.append(r.id)
         if r.status is ResourceStatus.TERMINATED:
             raise CloudError("failed_precondition", "sandbox is already deleted")
+        was_running = r.status is ResourceStatus.RUNNING
+        shell.reap(world, r)
         world.set_status(r, ResourceStatus.TERMINATED, "deleted")
+        if was_running:
+            shell.mark_down(world, r, world.now_s)
         r.usd_per_hour = r.idle_usd_per_hour = 0.0
         return {"ok": True, **view(r)}

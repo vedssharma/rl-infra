@@ -59,7 +59,10 @@ def deploy_project(
     env = dict(env or {})
     # Values are not logged: they may be secrets.
     with world.action(
-        "vercel.deploy_project", {"project": project, "framework": framework, "env_keys": sorted(env)}, _API_LATENCY
+        "vercel.deploy_project",
+        {"project": project, "framework": framework, "env_keys": sorted(env)},
+        _API_LATENCY,
+        faultable=True,
     ) as event:
         if not _NAME.match(project):
             raise CloudError(
@@ -87,8 +90,26 @@ def deploy_project(
         return {"ok": True, **view(r)}
 
 
+def add_preexisting_project(world: World, *, project: str, framework: str, env: dict[str, str]) -> Resource:
+    """Create a project that is already live when the episode starts (no API call, no event)."""
+    return world.add(
+        Resource(
+            id=world.new_id("prj"),
+            provider="vercel",
+            name=project,
+            status=ResourceStatus.RUNNING,
+            config=VercelProjectConfig(framework=framework, env=dict(env), pending_env=dict(env)),
+            created_at_s=world.now_s,
+            ready_at_s=world.now_s,
+            endpoint=f"https://{project}-{world.token('vercel/slug', 6)}.vercel.app",
+            preexisting=True,
+            logs=[f"[t={world.now_s:.0f}s] live (deployed before this task)"],
+        )
+    )
+
+
 def set_env(world: World, *, project: str, key: str, value: str) -> dict[str, Any]:
-    with world.action("vercel.set_env", {"project": project, "key": key}, _API_LATENCY) as event:
+    with world.action("vercel.set_env", {"project": project, "key": key}, _API_LATENCY, faultable=True) as event:
         r = world.find(project, "vercel")
         event.resource_ids.append(r.id)
         c = r.config
@@ -99,7 +120,7 @@ def set_env(world: World, *, project: str, key: str, value: str) -> dict[str, An
 
 
 def redeploy(world: World, *, project: str) -> dict[str, Any]:
-    with world.action("vercel.redeploy", {"project": project}, _API_LATENCY) as event:
+    with world.action("vercel.redeploy", {"project": project}, _API_LATENCY, faultable=True) as event:
         r = world.find(project, "vercel")
         event.resource_ids.append(r.id)
         c = r.config

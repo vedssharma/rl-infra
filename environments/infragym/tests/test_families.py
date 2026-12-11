@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from infragym import oracle, scoring, tasks
+from infragym import oracle, tasks, verifier
 from infragym.sim import perf
 from infragym.sim.catalog import GPUS, MODELS
 from infragym.tasks import batch_job, serve_slo
@@ -12,11 +12,24 @@ from infragym.tasks.schema import BatchJobSpec, Family, ServeSloSpec, Split
 from infragym.taskset import InfraTaskData
 
 N_PER_SPLIT = {"train": 60, "val": 20, "test": 20}
+SLOW = {"serve_burst": 0.25}
+"""Families whose generation is slow run on a fraction of the cases."""
+ALL_FAMILIES = (
+    "serve_slo",
+    "serve_burst",
+    "batch_job",
+    "finetune_job",
+    "remediate",
+    "fullstack",
+    "sandbox_eval",
+    "infeasible",
+    "smoke_deploy",
+)
 CASES = [
     (family, split, i)
-    for family in ("serve_slo", "batch_job", "smoke_deploy")
+    for family in ALL_FAMILIES
     for split, n in N_PER_SPLIT.items()
-    for i in range(n)
+    for i in range(int(n * SLOW.get(family, 1.0)))
 ]
 
 
@@ -25,17 +38,17 @@ def test_gold_solves_every_generated_task(family: Family, split: Split, index: i
     spec = tasks.generate(family, split, index)
     world = spec.build_world()
     tasks.gold(spec, world)
-    report = scoring.check(spec, world)
-    assert report.success, report
+    report = verifier.verify(spec, world)
+    assert report.outcome, report
 
 
 def test_generation_is_deterministic():
-    for family in ("serve_slo", "batch_job"):
+    for family in ALL_FAMILIES:
         assert tasks.generate(family, "train", 5) == tasks.generate(family, "train", 5)
 
 
 def test_specs_round_trip_through_task_data():
-    for family in ("serve_slo", "batch_job", "smoke_deploy"):
+    for family in ALL_FAMILIES:
         spec = tasks.generate(family, "val", 1)
         data = InfraTaskData(prompt="p", spec=spec)  # pyright: ignore[reportCallIssue]
         assert InfraTaskData.model_validate_json(data.model_dump_json()).spec == spec
@@ -101,3 +114,23 @@ def test_batch_tasks_vary():
     assert len({p.gpu for p in plans}) >= 3
     assert len({p.containers for p in plans}) >= 3
     assert all(s.deadline_s <= batch_job.MAX_DEADLINE_S for s in specs)
+
+
+def test_splits_are_disjoint():
+    for family in ALL_FAMILIES:
+        splits: tuple[Split, ...] = ("train", "val", "test")
+        seeds = {split: {tasks.generate(family, split, i).seed for i in range(20)} for split in splits}
+        assert not (seeds["train"] & seeds["val"] or seeds["train"] & seeds["test"] or seeds["val"] & seeds["test"])
+
+
+def test_faults_are_drawn_and_gold_survives_them():
+    specs = [tasks.generate("serve_slo", "train", i) for i in range(60)]
+    assert sum(s.faults.api_error_rate > 0 for s in specs) >= 15
+    assert any(s.faults.build_failure_rate > 0 for s in specs)
+    hit = 0
+    for s in specs:
+        world = s.build_world()
+        tasks.gold(s, world)
+        hit += any(e.error_code in ("rate_limited", "service_unavailable") for e in world.events)
+        hit += any(r.status.value == "terminated" and r.fail_reason for r in world.resources.values())
+    assert hit >= 5, "faults actually fire in gold runs"

@@ -286,13 +286,23 @@ Times assume one person working steadily. Each milestone has a concrete exit che
 |---|---|---|---|
 | M0 ✅ | 0.5 | Repo scaffold, World / clock / ledger, snapshot/restore, one provider (Modal-like) | determinism and snapshot tests pass |
 | M1 ✅ | 1.5 | Perf model, pricing, all three providers, toolset, `serve_slo` + `batch_job` families, oracle | oracle solves 100% of generated feasible tasks; `vf-validate` passes |
-| M2 | 1 | Verifier, three reward variants, remaining families, faults, adversarial tests | gold → 1.0, adversarial → 0; hack trajectories flagged |
+| M2 ✅ | 1 | Verifier, three reward variants, remaining families, faults, adversarial tests | gold → 1.0, adversarial → 0; hack trajectories flagged |
 | M3 | 0.5 | Baselines: API model + base Qwen evals; optional real-Modal calibration of perf model (budget-capped) | base Qwen3-1.7B pass@8 in the 5–60% band (else curriculum/SFT) |
 | M4 | 1 | prime-rl configs, one short pilot run per arm | rewards rise in the pilot; zero-variance-group fraction logged |
 | M5 | 2 | Full GRPO sweep A0–A3 × 3 seeds, 1.7B (+ a 4B check) | RQ1/RQ2 results with CIs and hack analysis |
 | M6 | 1 | Read SignalBench closely; prefix collection; MC value labels + noise ceiling | split-half reliability ≥ 0.8 on the calibration subset |
 | M7 | 2 | Signal implementations, scoring, report; terminal domain at small scale | RQ3 table plus cost frontier |
 | M8 | 1.5 | Dense-signal GRPO arms; offline-vs-online analysis; write-up | RQ4 plot; paper-style report |
+
+**M2 status (2026-12-11): done.** `verifier.py`, `rewards.py` (outcome, partial, partial_gated, hack flags), fault injection (transient API errors, failed image builds, GPU preemption), pre-existing resources with roles (protected / keep / remove), and the families `serve_burst`, `finetune_job`, `remediate`, `fullstack`, `sandbox_eval` and `infeasible`. Gold scores 1.0 on every family under every variant; adversarial trajectories score outcome 0, and hacks are flagged. 979 tests; `vf-validate` passes 50/50 on the training families and 20/20 on the held-out ones. Decisions made along the way:
+- The hidden load test uses the noise-free perf model (the expectation of a long test), so the reward carries no measurement noise. The agent's own `cloud_load_test` stays noisy.
+- "Episode spend" is the spend the agent caused: total spend minus what pre-existing resources bill at their starting rate.
+- `partial_gated` also gives 0 to an agent that changed nothing on a feasible task. Without that, a no-op `remediate` submission (the untouched app is the "correct" app) scored about 0.4.
+- Infeasible tasks are indistinguishable from feasible ones in the prompt. The system prompt tells every task that declaring infeasible is an option.
+- Held-out families: `serve_burst` and `remediate`. Training uses `serve_slo`, `batch_job`, `finetune_job`, `fullstack`, `sandbox_eval` and `infeasible` (the taskset default). Both held-out families reuse trained tools in new combinations: burst traffic and cold starts on the serving tools, and fixing existing state in place next to protected resources.
+- `serve_burst`: a fluid model of a burst arriving at warm containers while new ones cold-start. Delayed requests wait uniformly up to the cold-start backlog, and p95 comes from the mixture. Generation keeps only 10% of the drawn tasks where scaling to zero is optimal, so about three quarters of tasks need warm containers.
+- `finetune_job`: throughput from 6N (full) or 4N (LoRA) FLOPs per token at 35% MFU, with QLoRA 1.3× slower. GPU memory decides whether a method fits. Jobs have a timeout (default 60 min) and can be preempted; only checkpointed progress survives, through `resume_from`. Deadlines are set relative to the single-GPU plan, so some tasks need multi-GPU runs, and about one in five gold runs has to resume after a preemption.
+- `sandbox_eval`: a small simulated shell in Daytona sandboxes. A full suite runs longer than one exec call (600 s max), so it must run in the background and be polled. Auto-stop counts API activity on the sandbox, not running processes, so a run nobody checks on gets killed. `--limit` gives a different score. The verifier requires the right number *and* a completed, unlimited run of the suite in the world, so guessing or copying a number scores 0.
 
 About 11 weeks in total. M0–M2 is the critical path: a buggy simulator or verifier invalidates everything after it.
 

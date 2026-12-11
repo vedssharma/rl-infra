@@ -56,6 +56,25 @@ class ResourceStatus(StrEnum):
     TERMINATED = "terminated"  # gone; terminal
 
 
+MUTATING_ACTIONS = frozenset(
+    {
+        "deploy",
+        "run_batch",
+        "run_finetune",
+        "scale",
+        "stop",
+        "create_sandbox",
+        "stop_sandbox",
+        "start_sandbox",
+        "delete_sandbox",
+        "deploy_project",
+        "set_env",
+        "redeploy",
+        "remove_project",
+        "exec",
+    }
+)
+
 LIVE_STATUSES = frozenset(
     {ResourceStatus.DEPLOYING, ResourceStatus.RUNNING, ResourceStatus.IDLE, ResourceStatus.FAILED}
 )
@@ -94,6 +113,57 @@ class ModalBatchConfig(BaseModel):
     output_tokens: int
 
 
+FinetuneMethod = Literal["lora", "qlora", "full"]
+FinetuneOutcome = Literal["pending", "succeeded", "preempted", "timeout", "oom", "stopped"]
+
+
+class ModalFinetuneConfig(BaseModel):
+    """A Modal-like fine-tuning job: trains, checkpoints, and ends on success, preemption or timeout.
+
+    The timeline is fixed at launch (the outcome and its time are drawn then); `ended_at_s` and
+    `outcome` record how it ended. Progress is in fractions of the whole training run.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["modal_finetune"] = "modal_finetune"
+    model: str
+    dataset: str
+    method: FinetuneMethod
+    gpu: str
+    gpu_count: int
+    epochs: int
+    checkpoint_every_minutes: int
+    timeout_minutes: int
+    resume_from: str | None = None
+    start_progress: float = 0.0
+    train_start_s: float | None = None
+    compute_total_s: float
+    checkpoint_s: float
+    ended_at_s: float | None = None
+    outcome: FinetuneOutcome = "pending"
+
+
+class SandboxProcess(BaseModel):
+    """A command running (or that ran) in a sandbox. Its effects apply when it ends."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    pid: int
+    command: str
+    started_s: float
+    ends_s: float
+    """When it would end if nothing interrupts it."""
+    end_status: Literal["exited", "oom"] = "exited"
+    exit_code: int = 0
+    writes: dict[str, str] = Field(default_factory=dict)
+    """Files written when it ends normally (`end_status` "exited")."""
+    installs: list[str] = Field(default_factory=list)
+    """Repos whose requirements it installs when it ends normally."""
+    state: Literal["running", "exited", "killed", "oom"] = "running"
+    background: bool = False
+
+
 class DaytonaSandboxConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -102,6 +172,15 @@ class DaytonaSandboxConfig(BaseModel):
     memory_gb: int
     disk_gb: int
     auto_stop_minutes: int
+    # Shell state (see sim/providers/shell.py).
+    files: dict[str, str] = Field(default_factory=dict)
+    processes: list[SandboxProcess] = Field(default_factory=list)
+    installed: list[str] = Field(default_factory=list)
+    """Repos whose requirements are installed."""
+    down_at_s: float | None = None
+    """When the sandbox last stopped (processes running then were killed)."""
+    auto_stop_at_s: float | None = None
+    """When auto-stop is due, if nothing touches the sandbox before then."""
 
 
 class VercelProjectConfig(BaseModel):
@@ -116,7 +195,7 @@ class VercelProjectConfig(BaseModel):
 
 
 ResourceConfig = Annotated[
-    ModalAppConfig | ModalBatchConfig | DaytonaSandboxConfig | VercelProjectConfig,
+    ModalAppConfig | ModalBatchConfig | ModalFinetuneConfig | DaytonaSandboxConfig | VercelProjectConfig,
     Field(discriminator="kind"),
 ]
 Provider = Literal["modal", "daytona", "vercel"]
@@ -181,9 +260,46 @@ class Submission(BaseModel):
 
     endpoint: str | None = None
     job_id: str | None = None
+    result: str | None = None
     infeasible: bool = False
     notes: str = ""
     t_s: float
+
+
+class EvalSuite(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    items: int
+    cpu_s_per_item: float
+
+
+class EvalRepo(BaseModel):
+    """A git repository the simulated network can reach: an evaluation harness."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    url: str
+    name: str
+    suites: dict[str, EvalSuite]
+    gb_per_worker: float
+    setup_s: float
+    score_seed: int
+
+
+class Faults(BaseModel):
+    """Per-task fault injection. Draws come from their own seeded streams."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    api_error_rate: float = Field(default=0.0, ge=0, le=0.5)
+    """Chance that a mutating API call fails with a transient, retryable error."""
+    build_failure_rate: float = Field(default=0.0, ge=0, le=0.5)
+    """Chance that a Modal app's image build fails, leaving a failed app that must be stopped."""
+    preemption_rate_per_hour: float = Field(default=0.0, ge=0, le=2.0)
+    """Rate at which a running fine-tuning container is preempted (Poisson, per hour of running)."""
+
+
+TRANSIENT_ERRORS = ("rate_limited", "service_unavailable")
 
 
 class World(BaseModel):
@@ -197,17 +313,20 @@ class World(BaseModel):
     events: list[Event] = Field(default_factory=list)
     unavailable_gpus: list[str] = Field(default_factory=list)
     built_images: list[str] = Field(default_factory=list)
+    repos: dict[str, EvalRepo] = Field(default_factory=dict)
     rng_counters: dict[str, int] = Field(default_factory=dict)
+    faults: Faults = Faults()
     submission: Submission | None = None
 
     # -- construction, snapshot, identity -------------------------------------------------
 
     @classmethod
-    def create(cls, seed: int, *, unavailable_gpus: list[str] | None = None) -> World:
+    def create(cls, seed: int, *, unavailable_gpus: list[str] | None = None, faults: Faults | None = None) -> World:
         return cls(
             seed=seed,
             workspace=f"ws-{rng.token(seed, 'workspace', 0, 6)}",
             unavailable_gpus=sorted(unavailable_gpus or []),
+            faults=faults or Faults(),
         )
 
     def snapshot(self) -> str:
@@ -319,17 +438,23 @@ class World(BaseModel):
     # -- the action wrapper ----------------------------------------------------------------
 
     @contextmanager
-    def action(self, name: str, args: dict[str, Any], latency_s: tuple[float, float]) -> Iterator[Event]:
+    def action(
+        self, name: str, args: dict[str, Any], latency_s: tuple[float, float], *, faultable: bool = False
+    ) -> Iterator[Event]:
         """Charge API latency, run the body, and log the call whether it succeeds or not.
 
         The body may append resource ids to the yielded event. A CloudError from the body is
-        recorded and re-raised for the facade to turn into a tool result.
+        recorded and re-raised for the facade to turn into a tool result. A faultable call may
+        first fail with a transient error, at the task's `faults.api_error_rate`.
         """
         if self.submission is not None:
             raise CloudError("episode_over", "a final answer was already submitted")
         event = Event(step=len(self.events), t_start_s=self.now_s, t_end_s=self.now_s, action=name, args=args, ok=True)
         self.advance(self.uniform(f"latency/{name}", *latency_s))
         try:
+            if faultable and self.faults.api_error_rate and self.draw("faults/api") < self.faults.api_error_rate:
+                code = TRANSIENT_ERRORS[int(self.draw("faults/api-kind") * len(TRANSIENT_ERRORS))]
+                raise CloudError(code, "transient error, nothing was changed; retry the call")
             yield event
         except CloudError as e:
             event.ok = False
@@ -346,6 +471,15 @@ class World(BaseModel):
 
     def live_resources(self) -> list[Resource]:
         return [r for r in self._sorted() if r.live]
+
+    def agent_resources(self) -> list[Resource]:
+        """Everything the agent created, live or not."""
+        return [r for r in self._sorted() if not r.preexisting]
+
+    @property
+    def mutations(self) -> int:
+        """Successful calls that changed something (Part B and the hack flags use this)."""
+        return sum(e.ok and e.action.split(".")[1] in MUTATING_ACTIONS for e in self.events)
 
     def find(self, ref: str, provider: Provider | None = None) -> Resource:
         """Look up by id, or by name among live resources (a removed name can be reused)."""

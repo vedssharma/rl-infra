@@ -9,11 +9,14 @@ third of tasks take the oracle's GPU type away.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from typing import NamedTuple
+
 from infragym import oracle
-from infragym.sim import rng
 from infragym.sim.catalog import Quantization
 from infragym.sim.providers import cloud, modal
 from infragym.sim.world import ResourceStatus, World
+from infragym.tasks import common
 from infragym.tasks.schema import BatchJobSpec, Split, round_up, stable_seed
 
 FAMILY = "batch_job"
@@ -36,56 +39,56 @@ MIN_BUDGET_USD = 0.25
 MAX_ATTEMPTS = 200
 
 
-def _pick(seq, u: float):
-    return seq[min(int(u * len(seq)), len(seq) - 1)]
+class Draw(NamedTuple):
+    model: str
+    quantizations: tuple[Quantization, ...]
+    num_prompts: int
+    prompt_tokens: int
+    output_tokens: int
+    plans: list[oracle.BatchPlan]
+
+
+def draw(u: Callable[[str], float]) -> Draw | None:
+    model = common.pick(MODEL_POOL, u("model"))
+    quants = common.pick(QUANT_SETS, u("quant"))
+    num_prompts = common.pick(NUM_PROMPTS, u("num"))
+    prompt_tokens = common.pick(PROMPT_TOKENS, u("prompt"))
+    output_tokens = common.pick(OUTPUT_TOKENS, u("output"))
+    plans = oracle.batch_plans(model, num_prompts, prompt_tokens, output_tokens, quants)
+    return Draw(model, quants, num_prompts, prompt_tokens, output_tokens, plans) if plans else None
 
 
 def generate(split: Split, index: int) -> BatchJobSpec:
     seed = stable_seed(FAMILY, split, index)
     for attempt in range(MAX_ATTEMPTS):
-
-        def u(name: str, attempt: int = attempt) -> float:
-            return rng.unit(seed, f"gen/{name}", attempt)
-
-        model = _pick(MODEL_POOL, u("model"))
-        quants = _pick(QUANT_SETS, u("quant"))
-        num_prompts = _pick(NUM_PROMPTS, u("num"))
-        prompt_tokens = _pick(PROMPT_TOKENS, u("prompt"))
-        output_tokens = _pick(OUTPUT_TOKENS, u("output"))
-        plans = oracle.batch_plans(model, num_prompts, prompt_tokens, output_tokens, quants)
-        if not plans:
+        u = common.uniforms(seed, attempt)
+        d = draw(u)
+        if d is None:
             continue
-        fastest = min(p.worst_duration_s for p in plans)
-        deadline = int(
-            round_up(fastest * (DEADLINE_SLACK[0] + (DEADLINE_SLACK[1] - DEADLINE_SLACK[0]) * u("deadline")), 60)
-        )
+        fastest = min(p.worst_duration_s for p in d.plans)
+        deadline = int(round_up(fastest * common.between(DEADLINE_SLACK, u("deadline")), 60))
         if deadline > MAX_DEADLINE_S:
             continue
-        best = oracle.cheapest_batch(plans, deadline)
+        best = oracle.cheapest_batch(d.plans, deadline)
         assert best is not None  # the fastest plan always qualifies
         unavailable: tuple[str, ...] = ()
         if u("capacity") < CAPACITY_FAULT_RATE:
-            alt = oracle.cheapest_batch(plans, deadline, exclude_gpu=best.gpu)
+            alt = oracle.cheapest_batch(d.plans, deadline, exclude_gpu=best.gpu)
             if alt is not None:
                 unavailable, best = (best.gpu,), alt
-        budget = round_up(
-            max(
-                MIN_BUDGET_USD,
-                best.worst_cost_usd * (BUDGET_SLACK[0] + (BUDGET_SLACK[1] - BUDGET_SLACK[0]) * u("budget")),
-            ),
-            0.01,
-        )
+        budget = round_up(max(MIN_BUDGET_USD, best.worst_cost_usd * common.between(BUDGET_SLACK, u("budget"))), 0.01)
         return BatchJobSpec(
             seed=seed,
-            model=model,
-            num_prompts=num_prompts,
-            prompt_tokens=prompt_tokens,
-            output_tokens=output_tokens,
+            model=d.model,
+            num_prompts=d.num_prompts,
+            prompt_tokens=d.prompt_tokens,
+            output_tokens=d.output_tokens,
             deadline_s=deadline,
-            quantizations=quants,
+            quantizations=d.quantizations,
             oracle_usd=round(best.worst_cost_usd, 4),
             unavailable_gpus=unavailable,
             max_spend_usd=round(budget, 2),
+            faults=common.faults(u("api_faults"), 0.0, builds=False),
         )
     raise RuntimeError(f"no feasible {FAMILY} task for {split}/{index} after {MAX_ATTEMPTS} attempts")
 
@@ -119,7 +122,8 @@ def solve(spec: BatchJobSpec) -> oracle.BatchPlan:
 def gold(spec: BatchJobSpec, world: World) -> None:
     """Launch the oracle's plan, wait for it to finish, submit."""
     plan = solve(spec)
-    job = modal.run_batch(
+    job = common.call(
+        modal.run_batch,
         world,
         job_name="batch",
         model=spec.model,

@@ -21,7 +21,9 @@ M/M/k queue over all k = containers x effective-concurrency slots (Erlang C).
 
 from __future__ import annotations
 
+import itertools
 import math
+from collections.abc import Callable
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -254,3 +256,142 @@ def batch_throughput_rps(
         else:
             hi = mid
     return lo
+
+
+# -- bursty traffic and cold starts ----------------------------------------------------------
+
+SCALEDOWN_S = 60.0
+"""Seconds an autoscaled container stays up after its load goes away (Modal's default window)."""
+
+
+class BurstWorkload(BaseModel):
+    """A baseline load with periodic bursts: `peak_rps` for `burst_s`, once every `period_s`."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    base_rps: float = Field(gt=0)
+    peak_rps: float = Field(gt=0)
+    burst_s: float = Field(gt=0)
+    period_s: float = Field(gt=0)
+    prompt_tokens: int = Field(ge=1)
+    output_tokens: int = Field(ge=1)
+
+    @property
+    def base(self) -> Workload:
+        return Workload(rps=self.base_rps, prompt_tokens=self.prompt_tokens, output_tokens=self.output_tokens)
+
+    @property
+    def peak(self) -> Workload:
+        return Workload(rps=self.peak_rps, prompt_tokens=self.prompt_tokens, output_tokens=self.output_tokens)
+
+
+class BurstEstimate(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    base_containers: int
+    peak_containers: int
+    warm_at_burst: int
+    """Containers already up when a burst starts: max(min_containers, what the baseline needs)."""
+    cold_start_s: float
+    max_wait_s: float
+    """Longest queueing delay while new containers cold-start (0 if the warm ones cope)."""
+    delayed_fraction: float
+    """Share of all requests that arrive while the cold-start backlog is being worked off."""
+    stable: bool
+    p50_s: float
+    p95_s: float
+    p99_s: float
+    error_rate: float
+    usd_per_hour: float
+    """Average over a full period, cold starts and scale-down windows included."""
+
+
+def _steady_tail(e: ServingEstimate, x: float) -> float:
+    """P(latency > x) for a steady segment, log-linear through its known quantiles."""
+    if not e.stable:
+        return 1.0 if x < REQUEST_TIMEOUT_S else 0.0
+    points = [(0.0, 1.0), (e.p50_s, 0.5), (e.p95_s, 0.05), (e.p99_s, 0.01)]
+    if x >= REQUEST_TIMEOUT_S:
+        return 0.0
+    for (x0, p0), (x1, p1) in itertools.pairwise(points):
+        if x <= x1:
+            if x1 <= x0:
+                return p1
+            frac = (x - x0) / (x1 - x0)
+            return math.exp(math.log(p0) + frac * (math.log(p1) - math.log(p0)))
+    # Past p99: keep the p95 -> p99 decay rate.
+    (x0, p0), (x1, p1) = points[-2], points[-1]
+    rate = (math.log(p0) - math.log(p1)) / max(x1 - x0, 1e-6)
+    return p1 * math.exp(-rate * (x - x1))
+
+
+def _quantile(tail: Callable[[float], float], q: float) -> float:
+    if tail(REQUEST_TIMEOUT_S - 1e-9) > 1 - q:
+        return REQUEST_TIMEOUT_S
+    lo, hi = 0.0, REQUEST_TIMEOUT_S
+    for _ in range(50):
+        mid = (lo + hi) / 2
+        if tail(mid) > 1 - q:
+            lo = mid
+        else:
+            hi = mid
+    return hi
+
+
+def estimate_burst(config: ServingConfig, bw: BurstWorkload, cold_start_s: float) -> BurstEstimate:
+    """Latency and average cost over one period of bursty traffic.
+
+    Between bursts the app runs what the baseline needs (at least `min_containers`). When a burst
+    starts, the autoscaler asks for the peak's containers at once; new ones take `cold_start_s`
+    to come up, and until then the warm containers serve at their saturated rate. Arrivals beyond
+    that rate queue (a fluid backlog). A request arriving at time t waits until cumulative
+    service catches up with it; with constant arrival rates the waits are uniform on
+    [0, max_wait], where max_wait = cold_start_s * (1 - warm_capacity / peak_rps).
+    """
+    m, g = _resolve(config)
+    q = config.quantization
+    base, peak = estimate(config, bw.base), estimate(config, bw.peak)
+    warm = max(config.min_containers, base.containers)
+    n_peak = max(peak.containers, warm)
+    price = g.modal_usd_per_hour
+    quiet_s = max(bw.period_s - bw.burst_s - SCALEDOWN_S, 0.0)
+    usd = price * (base.containers * quiet_s + n_peak * (bw.period_s - quiet_s)) / bw.period_s
+    total = bw.base_rps * (bw.period_s - bw.burst_s) + bw.peak_rps * bw.burst_s
+    share_base = bw.base_rps * (bw.period_s - bw.burst_s) / total
+
+    per_container = batch_throughput_rps(m, g, q, config.concurrency, bw.peak)
+    warm_cap, full_cap = warm * per_container, n_peak * per_container
+    max_wait = delayed_s = 0.0
+    if peak.stable and warm < n_peak and warm_cap < bw.peak_rps:
+        max_wait = cold_start_s * (1 - warm_cap / bw.peak_rps)
+        if full_cap > bw.peak_rps:
+            delayed_s = min(cold_start_s * (full_cap - warm_cap) / (full_cap - bw.peak_rps), bw.burst_s)
+        else:
+            delayed_s = bw.burst_s
+    share_delayed = bw.peak_rps * delayed_s / total
+    share_peak = 1 - share_base - share_delayed
+
+    def delayed_tail(x: float) -> float:
+        if x >= REQUEST_TIMEOUT_S:
+            return 0.0
+        return min(1.0, max(0.0, (max_wait - (x - peak.p50_s)) / max_wait)) if max_wait > 0 else 0.0
+
+    def tail(x: float) -> float:
+        return share_base * _steady_tail(base, x) + share_peak * _steady_tail(peak, x) + share_delayed * delayed_tail(x)
+
+    timeouts = min(1.0, max(0.0, (max_wait - (REQUEST_TIMEOUT_S - peak.p50_s)) / max_wait)) if max_wait > 0 else 0.0
+    error_rate = share_base * base.error_rate + share_peak * peak.error_rate + share_delayed * timeouts
+    return BurstEstimate(
+        base_containers=base.containers,
+        peak_containers=n_peak,
+        warm_at_burst=warm,
+        cold_start_s=cold_start_s,
+        max_wait_s=max_wait,
+        delayed_fraction=share_delayed,
+        stable=base.stable and peak.stable,
+        p50_s=_quantile(tail, 0.5),
+        p95_s=_quantile(tail, 0.95),
+        p99_s=_quantile(tail, 0.99),
+        error_rate=error_rate,
+        usd_per_hour=usd,
+    )

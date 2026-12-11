@@ -82,6 +82,16 @@ MODELS: dict[str, ServableModel] = {
 }
 
 
+DATASETS: dict[str, int] = {
+    # Simulated fine-tuning datasets: name -> training tokens per epoch.
+    "support-tickets": 25_000_000,
+    "medical-qa": 50_000_000,
+    "code-review-comments": 100_000_000,
+    "legal-clauses": 200_000_000,
+    "multilingual-chat": 400_000_000,
+}
+
+
 def weights_gb(model: ServableModel, quantization: Quantization) -> float:
     return model.params_b * BYTES_PER_PARAM[quantization]
 

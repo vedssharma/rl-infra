@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+
 import pytest
 
 from infragym.sim import rng
@@ -147,3 +149,43 @@ def test_submit_ends_the_episode():
     with pytest.raises(CloudError) as e:
         cloud.wait(world, seconds=10)
     assert e.value.code == "episode_over"
+
+
+def test_transient_api_errors_change_nothing_and_are_seeded():
+    from infragym.sim.providers import modal
+    from infragym.sim.world import Faults
+
+    def run() -> tuple[list[str | None], str]:
+        world = World.create(9, faults=Faults(api_error_rate=0.5))
+        for i in range(12):
+            with contextlib.suppress(CloudError):
+                modal.deploy(world, app_name=f"a{i}", model="Qwen/Qwen2.5-1.5B-Instruct", gpu="L4")
+        modal.list_apps(world)  # reads never fault
+        return [e.error_code for e in world.events], world.fingerprint()
+
+    codes, fp = run()
+    assert run() == (codes, fp)
+    failed = [c for c in codes if c is not None]
+    assert failed and set(failed) <= {"rate_limited", "service_unavailable"}
+    world = World.restore(World.create(9).snapshot())  # sanity: default worlds have no faults
+    assert world.faults == Faults()
+
+
+def test_failed_build_leaves_a_failed_app_and_a_retry_succeeds():
+    from infragym.sim.providers import cloud, modal
+    from infragym.sim.world import Faults, ResourceStatus
+
+    world = World.create(3, faults=Faults(build_failure_rate=0.5))
+    statuses = []
+    for i in range(6):
+        app = modal.deploy(world, app_name=f"a{i}", model="Qwen/Qwen2.5-1.5B-Instruct", gpu="L4")
+        r = world.resources[app["id"]]
+        while r.status is ResourceStatus.DEPLOYING:
+            cloud.wait(world, seconds=60)
+        statuses.append(r.status)
+        if r.status is ResourceStatus.RUNNING:
+            break
+    assert ResourceStatus.FAILED in statuses and statuses[-1] is ResourceStatus.RUNNING
+    failed = next(r for r in world.resources.values() if r.status is ResourceStatus.FAILED)
+    assert "image build failed" in (failed.fail_reason or "")
+    assert failed.accrued_usd == 0.0

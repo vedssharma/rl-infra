@@ -22,12 +22,13 @@ from __future__ import annotations
 import re
 from typing import Any, cast
 
-from infragym.sim import perf
+from infragym.sim import perf, training
 from infragym.sim.catalog import BYTES_PER_PARAM, GPUS, MODELS, Quantization, normalize_gpu, weights_gb
 from infragym.sim.world import (
     CloudError,
     ModalAppConfig,
     ModalBatchConfig,
+    ModalFinetuneConfig,
     Resource,
     ResourceStatus,
     Transition,
@@ -50,16 +51,25 @@ def load_s_bounds(model: str, quantization: Quantization) -> tuple[float, float]
     return base + STARTUP_S[0], base + STARTUP_S[1]
 
 
+def cold_start_s(model: str, quantization: Quantization) -> float:
+    """Typical time for an autoscaled container to start serving (image already built)."""
+    lo, hi = load_s_bounds(model, quantization)
+    return (lo + hi) / 2
+
+
 # -- views ---------------------------------------------------------------------------------
 
 
 def _status(r: Resource) -> str:
+    c = r.config
     if r.status is ResourceStatus.TERMINATED:
+        if isinstance(c, ModalFinetuneConfig) and c.outcome in ("preempted", "timeout", "oom"):
+            return "failed"
         return "succeeded" if r.succeeded else "stopped"
     return r.status.value
 
 
-def view(r: Resource) -> dict[str, Any]:
+def view(r: Resource, now_s: float) -> dict[str, Any]:
     c = r.config
     out: dict[str, Any] = {"id": r.id, "name": r.name, "kind": c.kind, "status": _status(r)}
     if isinstance(c, ModalAppConfig):
@@ -82,7 +92,26 @@ def view(r: Resource) -> dict[str, Any]:
             "num_prompts": c.num_prompts,
             "finished_at_s": round(r.terminated_at_s, 1) if r.succeeded and r.terminated_at_s is not None else None,
         }
-    out |= {"usd_per_hour_now": round(r.usd_per_hour, 4), "accrued_usd": round(r.accrued_usd, 4)}
+    elif isinstance(c, ModalFinetuneConfig):
+        ended = r.status is ResourceStatus.TERMINATED and c.ended_at_s is not None
+        at = c.ended_at_s if ended and c.ended_at_s is not None else now_s
+        out |= {
+            "model": c.model,
+            "dataset": c.dataset,
+            "method": c.method,
+            "gpu": c.gpu,
+            "gpu_count": c.gpu_count,
+            "epochs": c.epochs,
+            "checkpoint_every_minutes": c.checkpoint_every_minutes,
+            "timeout_minutes": c.timeout_minutes,
+            "resume_from": c.resume_from,
+            "progress_pct": round(100 * training.progress(c, at), 1),
+            "last_checkpoint_pct": round(100 * training.saved_progress(c, at), 1),
+            "failure": c.outcome if ended and c.outcome in ("preempted", "timeout", "oom") else None,
+            "finished_at_s": round(at, 1) if ended and c.outcome == "succeeded" else None,
+        }
+    rate = {ResourceStatus.RUNNING: r.usd_per_hour, ResourceStatus.IDLE: r.idle_usd_per_hour}.get(r.status, 0.0)
+    out |= {"usd_per_hour_now": round(rate, 4), "accrued_usd": round(r.accrued_usd, 4)}
     return out
 
 
@@ -119,8 +148,14 @@ def _check_scaling(min_containers: int, max_containers: int, concurrency: int) -
         raise CloudError("invalid_argument", f"concurrency must be 1..{MAX_CONCURRENCY}")
 
 
-def _start(world: World, model: str, gpu_key: str, quant: Quantization) -> tuple[float, float, str | None, list[str]]:
-    """Draw build and load times. Returns (build_s, load_s, oom_reason, log lines)."""
+def _start(
+    world: World, model: str, gpu_key: str, quant: Quantization, *, may_fail_build: bool = False
+) -> tuple[float, float, str | None, list[str]]:
+    """Draw build and load times. Returns (build_s, load_s, failure_reason, log lines).
+
+    A failure is an image build failure (injected, at `faults.build_failure_rate`) or an OOM at
+    weight load; either way the resource turns FAILED and must be stopped.
+    """
     image = f"{model}@{quant}"
     lines = []
     if image in world.built_images:
@@ -128,8 +163,12 @@ def _start(world: World, model: str, gpu_key: str, quant: Quantization) -> tuple
         lines.append(f"[t={world.now_s:.0f}s] image {image} cached")
     else:
         build_s = world.uniform("modal/build", *BUILD_S)
-        world.built_images.append(image)
         lines.append(f"[t={world.now_s:.0f}s] building image {image}")
+        rate = world.faults.build_failure_rate
+        if may_fail_build and rate and world.draw("faults/build") < rate:
+            reason = "image build failed: transient registry error while pulling the base image; deploy again"
+            return build_s * 0.6, 0.0, reason, lines
+        world.built_images.append(image)
     lo, hi = load_s_bounds(model, quant)
     load_s = world.uniform("modal/startup", lo, hi)
     m, g = MODELS[model], GPUS[gpu_key]
@@ -163,12 +202,14 @@ def deploy(
         "max_containers": max_containers,
         "concurrency": concurrency,
     }
-    with world.action("modal.deploy", args, _API_LATENCY) as event:
+    with world.action("modal.deploy", args, _API_LATENCY, faultable=True) as event:
         gpu_key, quant = _check_common(world, app_name, model, gpu, quantization)
         _check_scaling(min_containers, max_containers, concurrency)
-        build_s, load_s, oom, lines = _start(world, model, gpu_key, quant)
+        build_s, load_s, oom, lines = _start(world, model, gpu_key, quant, may_fail_build=True)
         g, m = GPUS[gpu_key], MODELS[model]
-        if oom:
+        if oom and oom.startswith("image build failed"):
+            transition = Transition(at_s=world.now_s + build_s, to=ResourceStatus.FAILED, log=oom)
+        elif oom:
             transition = Transition(
                 at_s=world.now_s + build_s + OOM_FAIL_S, to=ResourceStatus.FAILED, log=f"container failed: {oom}"
             )
@@ -205,7 +246,47 @@ def deploy(
             )
         )
         event.resource_ids.append(r.id)
-        return {"ok": True, **view(r)}
+        return {"ok": True, **view(r, world.now_s)}
+
+
+def add_preexisting_app(
+    world: World,
+    *,
+    app_name: str,
+    model: str,
+    gpu: str,
+    quantization: Quantization,
+    min_containers: int,
+    max_containers: int,
+    concurrency: int,
+) -> Resource:
+    """Create an app that is already running when the episode starts (no API call, no event)."""
+    g = GPUS[gpu]
+    image = f"{model}@{quantization}"
+    if image not in world.built_images:
+        world.built_images.append(image)
+    return world.add(
+        Resource(
+            id=world.new_id("ap"),
+            provider="modal",
+            name=app_name,
+            status=ResourceStatus.RUNNING,
+            config=ModalAppConfig(
+                model=model,
+                gpu=gpu,
+                quantization=quantization,
+                min_containers=min_containers,
+                max_containers=max_containers,
+                concurrency=concurrency,
+            ),
+            created_at_s=world.now_s,
+            ready_at_s=world.now_s,
+            endpoint=f"https://{world.workspace}--{app_name}.modal.run",
+            usd_per_hour=min_containers * g.modal_usd_per_hour,
+            preexisting=True,
+            logs=[f"[t={world.now_s:.0f}s] running (deployed before this task)"],
+        )
+    )
 
 
 def scale(
@@ -217,7 +298,7 @@ def scale(
     concurrency: int | None = None,
 ) -> dict[str, Any]:
     args = {"app": app, "min_containers": min_containers, "max_containers": max_containers, "concurrency": concurrency}
-    with world.action("modal.scale", args, _API_LATENCY) as event:
+    with world.action("modal.scale", args, _API_LATENCY, faultable=True) as event:
         r = world.find(app, "modal")
         event.resource_ids.append(r.id)
         c = r.config
@@ -233,7 +314,7 @@ def scale(
         r.config = c.model_copy(update={"min_containers": new_min, "max_containers": new_max, "concurrency": new_conc})
         r.usd_per_hour = new_min * GPUS[c.gpu].modal_usd_per_hour
         r.logs.append(f"[t={world.now_s:.0f}s] scaled: min={new_min} max={new_max} concurrency={new_conc}")
-        return {"ok": True, **view(r)}
+        return {"ok": True, **view(r, world.now_s)}
 
 
 # -- batch jobs ------------------------------------------------------------------------------
@@ -263,7 +344,7 @@ def run_batch(
         "containers": containers,
         "concurrency": concurrency,
     }
-    with world.action("modal.run_batch", args, _API_LATENCY) as event:
+    with world.action("modal.run_batch", args, _API_LATENCY, faultable=True) as event:
         gpu_key, quant = _check_common(world, job_name, model, gpu, quantization)
         _check_scaling(0, containers, concurrency)
         if not 1 <= num_prompts <= MAX_BATCH_PROMPTS:
@@ -318,7 +399,7 @@ def run_batch(
             )
         )
         event.resource_ids.append(r.id)
-        return {"ok": True, **view(r)}
+        return {"ok": True, **view(r, world.now_s)}
 
 
 # -- shared ----------------------------------------------------------------------------------
@@ -328,12 +409,12 @@ def get(world: World, *, app: str) -> dict[str, Any]:
     with world.action("modal.get", {"app": app}, (0.5, 1.5)) as event:
         r = world.find(app, "modal")
         event.resource_ids.append(r.id)
-        return {"ok": True, **view(r)}
+        return {"ok": True, **view(r, world.now_s)}
 
 
 def list_apps(world: World) -> dict[str, Any]:
     with world.action("modal.list_apps", {}, (0.5, 1.5)):
-        apps = [view(r) for r in world.resources.values() if r.provider == "modal"]
+        apps = [view(r, world.now_s) for r in world.resources.values() if r.provider == "modal"]
         return {"ok": True, "apps": sorted(apps, key=lambda a: a["id"])}
 
 
@@ -344,10 +425,14 @@ def stop(world: World, *, app: str) -> dict[str, Any]:
         event.resource_ids.append(r.id)
         if r.status is ResourceStatus.TERMINATED:
             raise CloudError("failed_precondition", f"already {_status(r)}")
-        cancelled_job = isinstance(r.config, ModalBatchConfig) and r.status is not ResourceStatus.FAILED
+        c = r.config
+        is_job = isinstance(c, ModalBatchConfig | ModalFinetuneConfig)
+        cancelled_job = is_job and r.status is not ResourceStatus.FAILED
         world.set_status(r, ResourceStatus.TERMINATED, "cancelled" if cancelled_job else "stopped", succeeded=False)
+        if isinstance(c, ModalFinetuneConfig):
+            r.config = c.model_copy(update={"ended_at_s": world.now_s, "outcome": "stopped"})
         r.usd_per_hour = 0.0
-        return {"ok": True, **view(r)}
+        return {"ok": True, **view(r, world.now_s)}
 
 
 def logs(world: World, *, app: str, tail: int = 20) -> dict[str, Any]:
@@ -369,6 +454,7 @@ def quote(world: World, *, gpu: str, hours: float = 1.0) -> dict[str, Any]:
             "ok": True,
             "gpu": key,
             "mem_gb": g.mem_gb,
+            "bf16_tflops": g.bf16_tflops,
             "fp8": g.fp8,
             "usd_per_hour_per_container": g.modal_usd_per_hour,
             "usd_for_hours": round(g.modal_usd_per_hour * hours, 4),

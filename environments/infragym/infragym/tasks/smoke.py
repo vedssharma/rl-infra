@@ -11,6 +11,7 @@ from infragym.sim.catalog import GPUS, MODELS
 from infragym.sim.perf import loads
 from infragym.sim.providers import cloud, modal
 from infragym.sim.world import ResourceStatus, World
+from infragym.tasks import common
 from infragym.tasks.schema import SmokeSpec, Split, stable_seed
 
 FAMILY = "smoke_deploy"
@@ -53,7 +54,7 @@ def prompt(spec: SmokeSpec) -> str:
 def gold(spec: SmokeSpec, world: World) -> None:
     """A scripted solution, used by `Task.validate` and tests: cheapest available fitting GPU."""
     gpu = next(g for g in _fitting_gpus_by_price(spec.model) if g not in spec.unavailable_gpus)
-    app = modal.deploy(world, app_name="serve", model=spec.model, gpu=gpu, min_containers=1)
+    app = common.call(modal.deploy, world, app_name="serve", model=spec.model, gpu=gpu, min_containers=1)
     while world.resources[app["id"]].status is ResourceStatus.DEPLOYING:
         cloud.wait(world, seconds=60)
     cloud.submit(world, endpoint=app["endpoint"])

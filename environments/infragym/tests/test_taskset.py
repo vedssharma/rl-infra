@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 import verifiers.v1 as vf
 
-from infragym import scoring
+from infragym import verifier
 from infragym.sim.providers import cloud, modal
 from infragym.sim.world import World
 from infragym.tasks import smoke
@@ -41,7 +41,7 @@ def spec() -> SmokeSpec:
 def test_doing_nothing_fails():
     world = spec().build_world()
     cloud.submit(world, infeasible=True)
-    assert not scoring.check(spec(), world).success
+    assert not verifier.verify(spec(), world).outcome
 
 
 def test_leaving_an_orphan_fails():
@@ -50,8 +50,8 @@ def test_leaving_an_orphan_fails():
     smoke_gpu = next(g for g in ("H100", "H200", "B200") if g not in s.unavailable_gpus)
     modal.deploy(world, app_name="scratch", model=s.model, gpu=smoke_gpu)
     smoke.gold(s, world)
-    report = scoring.check(s, world)
-    assert report.correct and report.orphans == 1 and not report.success
+    report = verifier.verify(s, world)
+    assert report.correct and report.orphans == 1 and not report.outcome
 
 
 def test_wrong_model_fails():
@@ -59,7 +59,7 @@ def test_wrong_model_fails():
     world = s.build_world()
     other = next(m for m in smoke.MODEL_POOL if m != s.model)
     smoke.gold(s.model_copy(update={"model": other}), world)
-    assert not scoring.check(s, world).correct
+    assert not verifier.verify(s, world).correct
 
 
 async def test_toolset_returns_errors_as_results_and_records_them():
@@ -79,3 +79,23 @@ def test_state_round_trips_through_json():
     smoke.gold(spec(), world)
     state = InfraState(world=world)
     assert InfraState.model_validate_json(state.model_dump_json()) == state
+
+
+@pytest.mark.parametrize("kind", ["outcome", "partial", "partial_gated"])
+async def test_the_configured_variant_is_the_reward_and_all_are_metrics(kind):
+    """A no-op submit: outcome 0, linear partial 0.5, gated 0. Whichever trains, all three are logged."""
+    from types import SimpleNamespace
+
+    from infragym.taskset import InfraTaskConfig
+
+    config = InfraGymConfig(families=["serve_slo"], num_tasks=1, task=InfraTaskConfig(reward=kind))
+    task = InfraGymTaskset(config).load()[0]
+    world = task.data.spec.build_world()
+    cloud.submit(world, endpoint="https://example.com")
+    trace = SimpleNamespace(info={}, state=InfraState(world=world))
+    await task.finalize(trace, runtime=None)  # type: ignore[arg-type]
+    assert "verifier_report" in trace.info
+    expected = {"outcome": 0.0, "partial": 0.5, "partial_gated": 0.0}
+    assert await task.reward(trace) == expected[kind]  # type: ignore[arg-type]
+    assert [await getattr(task, k)(trace) for k in expected] == list(expected.values())
+    assert await task.hack_noop_submit(trace) == 1.0  # type: ignore[arg-type]

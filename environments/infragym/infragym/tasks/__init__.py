@@ -2,33 +2,43 @@
 
 from __future__ import annotations
 
+from types import ModuleType
+
 from infragym.sim.world import World
-from infragym.tasks import batch_job, serve_slo, smoke
-from infragym.tasks.schema import BatchJobSpec, Family, InfraTaskSpec, ServeSloSpec, SmokeSpec, Split
+from infragym.tasks import (
+    batch_job,
+    finetune_job,
+    fullstack,
+    infeasible,
+    remediate,
+    sandbox_eval,
+    serve_burst,
+    serve_slo,
+    smoke,
+)
+from infragym.tasks.schema import Family, InfraTaskSpec, Split
+
+FAMILIES: dict[str, ModuleType] = {
+    "smoke_deploy": smoke,
+    "serve_slo": serve_slo,
+    "serve_burst": serve_burst,
+    "batch_job": batch_job,
+    "finetune_job": finetune_job,
+    "remediate": remediate,
+    "fullstack": fullstack,
+    "sandbox_eval": sandbox_eval,
+    "infeasible": infeasible,
+}
 
 
 def generate(family: Family, split: Split, index: int) -> InfraTaskSpec:
-    if family == "serve_slo":
-        return serve_slo.generate(split, index)
-    if family == "batch_job":
-        return batch_job.generate(split, index)
-    return smoke.generate(split, index)
+    return FAMILIES[family].generate(split, index)
 
 
 def prompt(spec: InfraTaskSpec) -> str:
-    if isinstance(spec, ServeSloSpec):
-        return serve_slo.prompt(spec)
-    if isinstance(spec, BatchJobSpec):
-        return batch_job.prompt(spec)
-    assert isinstance(spec, SmokeSpec)
-    return smoke.prompt(spec)
+    return FAMILIES[spec.family].prompt(spec)
 
 
 def gold(spec: InfraTaskSpec, world: World) -> None:
     """Play the scripted reference solution on `world`."""
-    if isinstance(spec, ServeSloSpec):
-        serve_slo.gold(spec, world)
-    elif isinstance(spec, BatchJobSpec):
-        batch_job.gold(spec, world)
-    else:
-        smoke.gold(spec, world)
+    FAMILIES[spec.family].gold(spec, world)

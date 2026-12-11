@@ -3,29 +3,42 @@
 A verifiers v1 taskset: an agent provisions and serves models through MCP tools that act on a
 deterministic simulated cloud. See [../../PLAN.md](../../PLAN.md).
 
-Status: **M1**.
+Status: **M2 done** (verifier, rewards, faults, all families). Next: M3 baselines.
 
 - **Simulator** (`infragym/sim/`): clock, cost ledger, scheduled transitions billed to the second,
-  seeded random streams, snapshot and restore.
+  seeded random streams, snapshot and restore, and per-task fault injection (transient API
+  errors, failed image builds, GPU preemption).
   - `perf.py`: an analytic serving model covering memory and the KV cache, decode and prefill
-    timing, prefill interference, Modal-style autoscaling and Erlang-C queueing.
-  - Providers: Modal-like (apps, batch jobs), Daytona-like (sandboxes; a stopped sandbox still
-    bills for disk) and Vercel-like (projects; env vars apply on redeploy).
-- **Tools** (`tools.py`): 25 MCP tools in one task-scoped toolset, including `cloud_load_test`,
-  which adds seeded measurement noise.
-- **Families** (`tasks/`):
+    timing, prefill interference, Modal-style autoscaling, Erlang-C queueing, and bursts that
+    arrive while containers cold-start.
+  - `training.py`: fine-tuning throughput, GPU memory, timeouts and checkpoints.
+  - Providers: Modal-like (apps, batch jobs, fine-tuning jobs), Daytona-like (sandboxes with a
+    small shell, `shell.py`; a stopped sandbox still bills for disk) and Vercel-like (projects;
+    env vars apply on redeploy).
+- **Tools** (`tools.py`): 28 MCP tools in one task-scoped toolset.
+- **Families** (`tasks/`), with constraints set relative to the `oracle.py` optimum:
   - `serve_slo`: p95 latency and $/hr targets at a steady load;
+  - `serve_burst` (held out): the same, under periodic bursts, so cold starts matter;
   - `batch_job`: a deadline and a total budget;
+  - `finetune_job`: fine-tune by a deadline and within budget, despite timeouts and preemption;
+  - `sandbox_eval`: run an eval suite in a sandbox in the background, report its score, delete
+    the sandbox;
+  - `remediate` (held out): fix a running app that misses its SLO and overspends, in place, while leaving
+    another team's app alone and removing a leftover;
+  - `fullstack`: serve a model and wire a Vercel front end to it, keeping an API key server-side;
+  - `infeasible`: looks like `serve_slo` or `batch_job`, but no configuration meets it; the agent
+    must declare it after cheap investigation;
   - `smoke_deploy`: a wiring check.
-
-  Constraints are set relative to the `oracle.py` optimum, and about a third of tasks remove the
-  optimal GPU type.
-- **Scoring** (`scoring.py`): deterministic per-family checks on the final world. The M2 verifier
-  and the reward variants build on these.
+- **Verifier** (`verifier.py`): correctness, a hidden load test, cost, cleanup, safety violations
+  and infeasibility, from the final world alone.
+- **Rewards** (`rewards.py`): `outcome`, `partial` and `partial_gated`, plus hack flags. Choose the
+  training reward with `--taskset.task.reward`; all of them are logged as metrics.
+- **Families by default** are the training ones (`taskset.TRAIN_FAMILIES`). Evaluate transfer on
+  `HELD_OUT_FAMILIES` with `--taskset.families '["serve_burst","remediate"]'`.
 
 ```bash
 uv run pytest environments/infragym -q
-uv run vf-validate infragym -n 24 --runtime.type subprocess
+uv run vf-validate infragym -n 50 --runtime.type subprocess
 uv run vf-validate infragym --taskset.families '["smoke_deploy"]' -n 8 --runtime.type subprocess
 ```
 
