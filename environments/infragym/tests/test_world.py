@@ -14,11 +14,11 @@ def script(world: World) -> None:
     a = modal.deploy(world, app_name="a", model="Qwen/Qwen2.5-7B-Instruct", gpu="A10", min_containers=1)
     modal.deploy(world, app_name="too-big", model="Qwen/Qwen2.5-72B-Instruct", gpu="L4")
     cloud.wait(world, seconds=600)
-    modal.scale(world, app=a["app_id"], min_containers=2, max_containers=4)
+    modal.scale(world, app=a["id"], min_containers=2, max_containers=4)
     with pytest.raises(CloudError):
-        modal.get_app(world, app="nope")
+        modal.get(world, app="nope")
     cloud.wait(world, seconds=900)
-    modal.stop_app(world, app="too-big")
+    modal.stop(world, app="too-big")
     modal.logs(world, app="a")
 
 
@@ -65,7 +65,7 @@ def test_fork_then_continue_matches_uninterrupted_run():
     first_half(paused)
     snap = paused.snapshot()
     # Diverge on the original after the snapshot: the snapshot must not see it.
-    modal.stop_app(paused, app="a")
+    modal.stop(paused, app="a")
 
     resumed = World.restore(snap)
     second_half(resumed)
@@ -108,16 +108,16 @@ def test_every_call_is_logged_even_on_error():
 def test_billing_runs_only_while_running():
     world = World.create(2)
     app = modal.deploy(world, app_name="a", model="Qwen/Qwen2.5-7B-Instruct", gpu="A10", min_containers=1)
-    r = world.resources[app["app_id"]]
+    r = world.resources[app["id"]]
     assert world.spend_usd == 0.0, "deploying is not billed"
     while r.status.value == "deploying":
         cloud.wait(world, seconds=30)
     assert r.ready_at_s is not None
     cloud.wait(world, seconds=1800)
     cloud.wait(world, seconds=1800)
-    modal.stop_app(world, app="a")
-    assert r.stopped_at_s is not None
-    billed_s = r.stopped_at_s - r.ready_at_s
+    modal.stop(world, app="a")
+    assert r.terminated_at_s is not None
+    billed_s = r.terminated_at_s - r.ready_at_s
     assert r.accrued_usd == pytest.approx(1.10 * billed_s / 3600, rel=1e-9)
     spend = world.spend_usd
     cloud.wait(world, seconds=1800)

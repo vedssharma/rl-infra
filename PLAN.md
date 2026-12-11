@@ -285,7 +285,7 @@ Times assume one person working steadily. Each milestone has a concrete exit che
 | M | Weeks | Deliverable | Exit check |
 |---|---|---|---|
 | M0 ✅ | 0.5 | Repo scaffold, World / clock / ledger, snapshot/restore, one provider (Modal-like) | determinism and snapshot tests pass |
-| M1 | 1.5 | Perf model, pricing, all three providers, toolset, `serve_slo` + `batch_job` families, oracle | oracle solves 100% of generated feasible tasks; `vf-validate` passes |
+| M1 ✅ | 1.5 | Perf model, pricing, all three providers, toolset, `serve_slo` + `batch_job` families, oracle | oracle solves 100% of generated feasible tasks; `vf-validate` passes |
 | M2 | 1 | Verifier, three reward variants, remaining families, faults, adversarial tests | gold → 1.0, adversarial → 0; hack trajectories flagged |
 | M3 | 0.5 | Baselines: API model + base Qwen evals; optional real-Modal calibration of perf model (budget-capped) | base Qwen3-1.7B pass@8 in the 5–60% band (else curriculum/SFT) |
 | M4 | 1 | prime-rl configs, one short pilot run per arm | rewards rise in the pilot; zero-variance-group fraction logged |

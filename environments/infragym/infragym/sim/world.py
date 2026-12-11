@@ -10,22 +10,27 @@ three places:
 Provider facades (`providers/`) are the only code that mutates a World, and they do it inside
 `World.action(...)`, which charges API latency on the simulated clock and appends an `Event`
 whether the call succeeds or fails.
+
+Time-driven changes (a build finishing, a batch job completing, a sandbox auto-stopping) are
+scheduled as `Transition`s on the resource. `advance()` applies them in time order and bills
+every resource piecewise between them, so costs are exact to the second.
 """
 
 from __future__ import annotations
 
 import hashlib
+import math
 from collections.abc import Iterator
 from contextlib import contextmanager
 from enum import StrEnum
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from infragym.sim import rng
 from infragym.sim.catalog import CATALOG_VERSION, Quantization
 
-MAX_WAIT_S = 1800.0
+MAX_WAIT_S = 3600.0
 
 
 class CloudError(Exception):
@@ -41,18 +46,26 @@ class CloudError(Exception):
 
 
 class ResourceStatus(StrEnum):
-    DEPLOYING = "deploying"  # accepted; image build and container start in progress; not billed
-    RUNNING = "running"  # serving; billed at usd_per_hour
-    FAILED = "failed"  # never became ready; not billed, but still exists until stopped
-    STOPPED = "stopped"  # torn down by the agent (or pre-task); terminal
+    """Provider-neutral lifecycle. Provider views translate these into their own words
+    (a terminated Modal app is "stopped"; an idle Daytona sandbox is "stopped")."""
+
+    DEPLOYING = "deploying"  # accepted; building or starting; not billed
+    RUNNING = "running"  # billed at usd_per_hour
+    IDLE = "idle"  # exists but not running; billed at idle_usd_per_hour (e.g. storage)
+    FAILED = "failed"  # never became ready; not billed, but exists until removed
+    TERMINATED = "terminated"  # gone; terminal
 
 
-LIVE_STATUSES = frozenset({ResourceStatus.DEPLOYING, ResourceStatus.RUNNING, ResourceStatus.FAILED})
+LIVE_STATUSES = frozenset(
+    {ResourceStatus.DEPLOYING, ResourceStatus.RUNNING, ResourceStatus.IDLE, ResourceStatus.FAILED}
+)
+
+
+# -- resource configs (one per resource kind) ----------------------------------------------
 
 
 class ModalAppConfig(BaseModel):
-    """A Modal-like GPU inference app. M1 turns `Resource.config` into a discriminated union
-    with Daytona sandbox and Vercel deployment configs."""
+    """A Modal-like GPU inference app behind an HTTPS endpoint, autoscaled on traffic."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -65,26 +78,82 @@ class ModalAppConfig(BaseModel):
     concurrency: int
 
 
+class ModalBatchConfig(BaseModel):
+    """A Modal-like batch inference job: runs every prompt, then shuts down by itself."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["modal_batch"] = "modal_batch"
+    model: str
+    gpu: str
+    quantization: Quantization
+    containers: int
+    concurrency: int
+    num_prompts: int
+    prompt_tokens: int
+    output_tokens: int
+
+
+class DaytonaSandboxConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["daytona_sandbox"] = "daytona_sandbox"
+    cpu: int
+    memory_gb: int
+    disk_gb: int
+    auto_stop_minutes: int
+
+
+class VercelProjectConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["vercel_project"] = "vercel_project"
+    framework: str
+    env: dict[str, str] = Field(default_factory=dict)
+    """Environment of the live deployment."""
+    pending_env: dict[str, str] = Field(default_factory=dict)
+    """Set since the last deploy; takes effect on redeploy."""
+
+
+ResourceConfig = Annotated[
+    ModalAppConfig | ModalBatchConfig | DaytonaSandboxConfig | VercelProjectConfig,
+    Field(discriminator="kind"),
+]
+Provider = Literal["modal", "daytona", "vercel"]
+
+
+class Transition(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    at_s: float
+    to: ResourceStatus
+    log: str
+    succeeded: bool | None = None
+
+
 class Resource(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     id: str
-    provider: Literal["modal"]
+    provider: Provider
     name: str
     status: ResourceStatus
-    config: ModalAppConfig
+    config: ResourceConfig
     created_at_s: float
     ready_at_s: float | None = None
-    """When a DEPLOYING resource turns RUNNING (or FAILED, if `fail_reason` is set)."""
+    """When the resource first started running (or was scheduled to)."""
+    terminated_at_s: float | None = None
     fail_reason: str | None = None
-    stopped_at_s: float | None = None
+    succeeded: bool | None = None
+    """For jobs: True when it finished its work, False when cancelled or failed."""
     endpoint: str | None = None
     usd_per_hour: float = 0.0
-    """Billing rate while RUNNING. Scale-to-zero apps bill 0 here; traffic cost arrives in M1."""
+    idle_usd_per_hour: float = 0.0
     accrued_usd: float = 0.0
     billed_until_s: float = 0.0
     preexisting: bool = False
     """Existed before the episode started (set up by the task, not the agent)."""
+    transitions: list[Transition] = Field(default_factory=list)
     logs: list[str] = Field(default_factory=list)
 
     @property
@@ -111,6 +180,7 @@ class Submission(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     endpoint: str | None = None
+    job_id: str | None = None
     infeasible: bool = False
     notes: str = ""
     t_s: float
@@ -163,39 +233,74 @@ class World(BaseModel):
     def uniform(self, stream: str, lo: float, hi: float) -> float:
         return lo + (hi - lo) * self.draw(stream)
 
+    def normal(self, stream: str) -> float:
+        """A standard normal draw (Box-Muller over two uniform draws)."""
+        u1 = max(self.draw(stream), 1e-12)
+        u2 = self.draw(stream)
+        return math.sqrt(-2.0 * math.log(u1)) * math.cos(2.0 * math.pi * u2)
+
+    def token(self, stream: str, length: int = 8) -> str:
+        counter = self.rng_counters.get(stream, 0)
+        self.rng_counters[stream] = counter + 1
+        return rng.token(self.seed, stream, counter, length)
+
     def new_id(self, prefix: str) -> str:
-        counter = self.rng_counters.get("ids", 0)
-        self.rng_counters["ids"] = counter + 1
-        return f"{prefix}-{rng.token(self.seed, 'ids', counter, 10)}"
+        return f"{prefix}-{self.token('ids', 10)}"
 
     # -- time and money --------------------------------------------------------------------
 
     def advance(self, dt_s: float) -> None:
-        """Move the clock forward: finish deployments that become ready, then bill."""
+        """Move the clock forward, applying scheduled transitions in time order."""
         if dt_s < 0:
             raise ValueError("time only moves forward")
         end = self.now_s + dt_s
-        for r in self._sorted():
-            if r.status is ResourceStatus.DEPLOYING and r.ready_at_s is not None and r.ready_at_s <= end:
-                if r.fail_reason:
-                    r.status = ResourceStatus.FAILED
-                    r.logs.append(f"[t={r.ready_at_s:.0f}s] container failed: {r.fail_reason}")
-                else:
-                    r.status = ResourceStatus.RUNNING
-                    r.billed_until_s = r.ready_at_s
-                    r.logs.append(f"[t={r.ready_at_s:.0f}s] ready, serving at {r.endpoint}")
-        self.now_s = end
+        while True:
+            due = [
+                (r.transitions[0].at_s, r.id)
+                for r in self.resources.values()
+                if r.transitions and r.transitions[0].at_s <= end
+            ]
+            if not due:
+                break
+            at_s, rid = min(due)
+            self._bill_to(max(at_s, self.now_s))
+            r = self.resources[rid]
+            self._apply(r, r.transitions.pop(0))
+        self._bill_to(end)
+
+    def _bill_to(self, t: float) -> None:
+        self.now_s = t
         for r in self._sorted():
             self.settle(r)
 
+    def _apply(self, r: Resource, tr: Transition) -> None:
+        r.status = tr.to
+        if tr.to is ResourceStatus.RUNNING and r.ready_at_s is None:
+            r.ready_at_s = self.now_s
+        if tr.to is ResourceStatus.TERMINATED:
+            r.terminated_at_s = self.now_s
+        if tr.succeeded is not None:
+            r.succeeded = tr.succeeded
+        r.logs.append(f"[t={self.now_s:.0f}s] {tr.log}")
+
     def settle(self, r: Resource) -> None:
-        """Bill a RUNNING resource up to now. Call before changing its rate or status."""
-        if r.status is not ResourceStatus.RUNNING:
-            return
-        start = max(r.billed_until_s, r.ready_at_s or 0.0)
-        if self.now_s > start:
-            r.accrued_usd += r.usd_per_hour * (self.now_s - start) / 3600.0
+        """Bill a resource up to now at its current rate. Call before changing its rate or status."""
+        rate = {ResourceStatus.RUNNING: r.usd_per_hour, ResourceStatus.IDLE: r.idle_usd_per_hour}.get(r.status, 0.0)
+        if self.now_s > r.billed_until_s:
+            r.accrued_usd += rate * (self.now_s - r.billed_until_s) / 3600.0
             r.billed_until_s = self.now_s
+
+    def set_status(self, r: Resource, status: ResourceStatus, log: str, *, succeeded: bool | None = None) -> None:
+        """Change status now (agent actions), cancelling anything scheduled."""
+        self.settle(r)
+        r.transitions.clear()
+        self._apply(r, Transition(at_s=self.now_s, to=status, log=log, succeeded=succeeded))
+
+    def add(self, r: Resource) -> Resource:
+        r.billed_until_s = self.now_s
+        r.transitions.sort(key=lambda t: t.at_s)
+        self.resources[r.id] = r
+        return r
 
     @property
     def spend_usd(self) -> float:
@@ -203,7 +308,13 @@ class World(BaseModel):
 
     @property
     def burn_usd_per_hour(self) -> float:
-        return sum(r.usd_per_hour for r in self.resources.values() if r.status is ResourceStatus.RUNNING)
+        total = 0.0
+        for r in self.resources.values():
+            if r.status is ResourceStatus.RUNNING:
+                total += r.usd_per_hour
+            elif r.status is ResourceStatus.IDLE:
+                total += r.idle_usd_per_hour
+        return total
 
     # -- the action wrapper ----------------------------------------------------------------
 
@@ -236,11 +347,15 @@ class World(BaseModel):
     def live_resources(self) -> list[Resource]:
         return [r for r in self._sorted() if r.live]
 
-    def find(self, ref: str) -> Resource:
-        """Look up by id, or by name among live resources (a stopped name can be reused)."""
-        if ref in self.resources:
-            return self.resources[ref]
-        named = [r for r in self.live_resources() if r.name == ref]
-        if not named:
-            raise CloudError("not_found", f"no resource with id or live name {ref!r}")
-        return named[0]
+    def find(self, ref: str, provider: Provider | None = None) -> Resource:
+        """Look up by id, or by name among live resources (a removed name can be reused)."""
+        r = self.resources.get(ref)
+        if r is None:
+            r = next((x for x in self.live_resources() if x.name == ref and provider in (None, x.provider)), None)
+        if r is None or (provider is not None and r.provider != provider):
+            where = f" on {provider}" if provider else ""
+            raise CloudError("not_found", f"no resource{where} with id or live name {ref!r}")
+        return r
+
+    def name_taken(self, provider: Provider, name: str) -> bool:
+        return any(r.name == name and r.provider == provider for r in self.live_resources())

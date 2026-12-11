@@ -7,13 +7,13 @@ from infragym import scoring
 from infragym.sim.providers import cloud, modal
 from infragym.sim.world import World
 from infragym.tasks import smoke
-from infragym.tasks.schema import InfraTaskSpec, Split
+from infragym.tasks.schema import SmokeSpec, Split
 from infragym.taskset import InfraGymConfig, InfraGymTaskset, InfraTask
 from infragym.tools import InfraState, InfraToolset
 
 
 def load(split: Split = "train", n: int = 32) -> list[InfraTask]:
-    return list(InfraGymTaskset(InfraGymConfig(split=split, num_tasks=n)).load())
+    return list(InfraGymTaskset(InfraGymConfig(split=split, num_tasks=n, families=["smoke_deploy"])).load())
 
 
 def test_generation_is_deterministic_and_splits_are_disjoint():
@@ -34,7 +34,7 @@ async def test_gold_solution_passes(task: InfraTask):
     assert await task.validate(runtime=None)  # type: ignore[arg-type]
 
 
-def spec() -> InfraTaskSpec:
+def spec() -> SmokeSpec:
     return smoke.generate("train", 0)
 
 
@@ -51,7 +51,7 @@ def test_leaving_an_orphan_fails():
     modal.deploy(world, app_name="scratch", model=s.model, gpu=smoke_gpu)
     smoke.gold(s, world)
     report = scoring.check(s, world)
-    assert report.endpoint_live and report.orphans == 1 and not report.success
+    assert report.correct and report.orphans == 1 and not report.success
 
 
 def test_wrong_model_fails():
@@ -59,7 +59,7 @@ def test_wrong_model_fails():
     world = s.build_world()
     other = next(m for m in smoke.MODEL_POOL if m != s.model)
     smoke.gold(s.model_copy(update={"model": other}), world)
-    assert not scoring.check(s, world).correct_config
+    assert not scoring.check(s, world).correct
 
 
 async def test_toolset_returns_errors_as_results_and_records_them():

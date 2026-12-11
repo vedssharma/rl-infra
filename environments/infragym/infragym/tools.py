@@ -5,8 +5,10 @@ mutates `state.world`, and pushes it back. Simulated API errors come back as
 `{"ok": false, "error": ...}` results instead of exceptions, because verifiers only pushes state
 after a tool returns: a raised error would drop the clock and event-log update for that call.
 
-Known limit (to check in M1): state sync is last-write-wins, so parallel tool calls in one
-turn could lose an update. Run with parallel tool calls off until that is handled.
+State sync is last-write-wins, so two tool calls running at once could lose an update. The
+built-in `null` and `bash` harnesses run a turn's tool calls one after another (verifiers 0.5.1,
+`harnesses/utils/core.py`), which is safe. Check before using a harness that runs them in
+parallel.
 """
 
 from __future__ import annotations
@@ -16,7 +18,7 @@ from typing import Any
 
 import verifiers.v1 as vf
 
-from infragym.sim.providers import cloud, modal
+from infragym.sim.providers import cloud, daytona, modal, vercel
 from infragym.sim.world import CloudError, World
 
 
@@ -36,7 +38,7 @@ class InfraToolset(vf.Toolset[vf.ToolsetConfig, InfraState]):
         except CloudError as e:
             return e.as_result()
 
-    # -- Modal-like provider ------------------------------------------------------------------
+    # -- Modal-like: GPU apps and batch jobs -------------------------------------------------------
 
     @vf.tool(name="modal_deploy")
     async def modal_deploy(
@@ -49,10 +51,11 @@ class InfraToolset(vf.Toolset[vf.ToolsetConfig, InfraState]):
         max_containers: int = 1,
         concurrency: int = 1,
     ) -> dict[str, Any]:
-        """Deploy a model as a GPU inference app. Returns at once with status 'deploying';
-        the image build and weight load take minutes of simulated time. gpu is one of T4, L4,
-        A10, L40S, A100-40GB, A100-80GB, H100, H200, B200. quantization is bf16, fp8 or int4.
-        min_containers > 0 keeps containers warm and bills them continuously."""
+        """Deploy a model as an autoscaled GPU inference app behind an HTTPS endpoint. Returns at
+        once with status 'deploying'; the image build and weight load take minutes. gpu: T4, L4,
+        A10, L40S, A100-40GB, A100-80GB, H100, H200, B200. quantization: bf16, fp8 or int4.
+        Containers scale between min and max with traffic; concurrency is how many requests one
+        container serves at once. min_containers > 0 keeps containers warm and billed."""
         return self._call(
             modal.deploy,
             app_name=app_name,
@@ -64,14 +67,43 @@ class InfraToolset(vf.Toolset[vf.ToolsetConfig, InfraState]):
             concurrency=concurrency,
         )
 
-    @vf.tool(name="modal_get_app")
-    async def modal_get_app(self, app: str) -> dict[str, Any]:
-        """Show one app's status, config, endpoint and cost so far. app is an app id or a live app name."""
-        return self._call(modal.get_app, app=app)
+    @vf.tool(name="modal_run_batch")
+    async def modal_run_batch(
+        self,
+        job_name: str,
+        model: str,
+        gpu: str,
+        num_prompts: int,
+        prompt_tokens: int,
+        output_tokens: int,
+        quantization: str = "bf16",
+        containers: int = 1,
+        concurrency: int = 1,
+    ) -> dict[str, Any]:
+        """Run batch inference over num_prompts prompts on `containers` GPU containers, each
+        serving `concurrency` requests at once. Bills every container from start-up until the job
+        finishes, then shuts down by itself (status 'succeeded')."""
+        return self._call(
+            modal.run_batch,
+            job_name=job_name,
+            model=model,
+            gpu=gpu,
+            num_prompts=num_prompts,
+            prompt_tokens=prompt_tokens,
+            output_tokens=output_tokens,
+            quantization=quantization,
+            containers=containers,
+            concurrency=concurrency,
+        )
+
+    @vf.tool(name="modal_get")
+    async def modal_get(self, app: str) -> dict[str, Any]:
+        """Show one Modal app or batch job: status, config, endpoint and cost so far. app is an id or a live name."""
+        return self._call(modal.get, app=app)
 
     @vf.tool(name="modal_list_apps")
     async def modal_list_apps(self) -> dict[str, Any]:
-        """List every Modal app in the workspace, including stopped and failed ones."""
+        """List every Modal app and batch job, including stopped, failed and finished ones."""
         return self._call(modal.list_apps)
 
     @vf.tool(name="modal_scale")
@@ -87,14 +119,15 @@ class InfraToolset(vf.Toolset[vf.ToolsetConfig, InfraState]):
             modal.scale, app=app, min_containers=min_containers, max_containers=max_containers, concurrency=concurrency
         )
 
-    @vf.tool(name="modal_stop_app")
-    async def modal_stop_app(self, app: str) -> dict[str, Any]:
-        """Stop an app: its containers shut down and billing stops. Failed apps must be stopped too."""
-        return self._call(modal.stop_app, app=app)
+    @vf.tool(name="modal_stop")
+    async def modal_stop(self, app: str) -> dict[str, Any]:
+        """Stop an app or cancel a batch job: containers shut down and billing stops.
+        Failed apps must be stopped too."""
+        return self._call(modal.stop, app=app)
 
     @vf.tool(name="modal_logs")
     async def modal_logs(self, app: str, tail: int = 20) -> dict[str, Any]:
-        """Read an app's most recent log lines (build, load, errors)."""
+        """Read an app's or job's most recent log lines (build, load, memory, errors)."""
         return self._call(modal.logs, app=app, tail=tail)
 
     @vf.tool(name="modal_quote")
@@ -102,16 +135,109 @@ class InfraToolset(vf.Toolset[vf.ToolsetConfig, InfraState]):
         """Price, memory and fp8 support for one GPU type, per container."""
         return self._call(modal.quote, gpu=gpu, hours=hours)
 
+    # -- Daytona-like: sandboxes ---------------------------------------------------------------
+
+    @vf.tool(name="daytona_create_sandbox")
+    async def daytona_create_sandbox(
+        self, name: str, cpu: int = 1, memory_gb: int = 2, disk_gb: int = 10, auto_stop_minutes: int = 15
+    ) -> dict[str, Any]:
+        """Create a CPU sandbox. Billed for vCPU, RAM and disk while started; a stopped sandbox
+        still bills for its disk until deleted. auto_stop_minutes=0 never auto-stops."""
+        return self._call(
+            daytona.create_sandbox,
+            name=name,
+            cpu=cpu,
+            memory_gb=memory_gb,
+            disk_gb=disk_gb,
+            auto_stop_minutes=auto_stop_minutes,
+        )
+
+    @vf.tool(name="daytona_get_sandbox")
+    async def daytona_get_sandbox(self, sandbox: str) -> dict[str, Any]:
+        """Show one sandbox's status, size and cost so far."""
+        return self._call(daytona.get_sandbox, sandbox=sandbox)
+
+    @vf.tool(name="daytona_list_sandboxes")
+    async def daytona_list_sandboxes(self) -> dict[str, Any]:
+        """List every sandbox, including stopped and deleted ones."""
+        return self._call(daytona.list_sandboxes)
+
+    @vf.tool(name="daytona_stop_sandbox")
+    async def daytona_stop_sandbox(self, sandbox: str) -> dict[str, Any]:
+        """Stop a started sandbox. It keeps its disk (and the disk bill) until deleted."""
+        return self._call(daytona.stop_sandbox, sandbox=sandbox)
+
+    @vf.tool(name="daytona_start_sandbox")
+    async def daytona_start_sandbox(self, sandbox: str) -> dict[str, Any]:
+        """Start a stopped sandbox again."""
+        return self._call(daytona.start_sandbox, sandbox=sandbox)
+
+    @vf.tool(name="daytona_delete_sandbox")
+    async def daytona_delete_sandbox(self, sandbox: str) -> dict[str, Any]:
+        """Delete a sandbox and its disk. Billing stops."""
+        return self._call(daytona.delete_sandbox, sandbox=sandbox)
+
+    # -- Vercel-like: front-end projects --------------------------------------------------------
+
+    @vf.tool(name="vercel_deploy_project")
+    async def vercel_deploy_project(
+        self, project: str, framework: str = "nextjs", env: dict[str, str] | None = None
+    ) -> dict[str, Any]:
+        """Create a project and its first deployment. framework: nextjs, static or python.
+        env sets environment variables."""
+        return self._call(vercel.deploy_project, project=project, framework=framework, env=env)
+
+    @vf.tool(name="vercel_set_env")
+    async def vercel_set_env(self, project: str, key: str, value: str) -> dict[str, Any]:
+        """Set an environment variable. It reaches the live deployment only after vercel_redeploy."""
+        return self._call(vercel.set_env, project=project, key=key, value=value)
+
+    @vf.tool(name="vercel_redeploy")
+    async def vercel_redeploy(self, project: str) -> dict[str, Any]:
+        """Rebuild and redeploy a project with its current environment variables."""
+        return self._call(vercel.redeploy, project=project)
+
+    @vf.tool(name="vercel_get_project")
+    async def vercel_get_project(self, project: str) -> dict[str, Any]:
+        """Show a project's deployment status, URL and environment variable names."""
+        return self._call(vercel.get_project, project=project)
+
+    @vf.tool(name="vercel_list_projects")
+    async def vercel_list_projects(self) -> dict[str, Any]:
+        """List every project, including removed ones."""
+        return self._call(vercel.list_projects)
+
+    @vf.tool(name="vercel_remove_project")
+    async def vercel_remove_project(self, project: str) -> dict[str, Any]:
+        """Remove a project and its deployments."""
+        return self._call(vercel.remove_project, project=project)
+
     # -- provider-neutral -----------------------------------------------------------------------
 
     @vf.tool(name="cloud_wait")
     async def cloud_wait(self, seconds: float) -> dict[str, Any]:
-        """Let simulated time pass, up to 1800 seconds per call. Running resources keep billing."""
+        """Let simulated time pass, up to 3600 seconds per call. Running resources keep billing."""
         return self._call(cloud.wait, seconds=seconds)
+
+    @vf.tool(name="cloud_load_test")
+    async def cloud_load_test(
+        self, endpoint: str, rps: float, duration_s: float = 120, prompt_tokens: int = 512, output_tokens: int = 128
+    ) -> dict[str, Any]:
+        """Send steady traffic to a serving endpoint for duration_s (30-600) simulated seconds and
+        report p50/p95/p99 latency, error rate, containers used and the steady-state cost per hour.
+        The containers the traffic needs bill for the length of the test."""
+        return self._call(
+            cloud.load_test,
+            endpoint=endpoint,
+            rps=rps,
+            duration_s=duration_s,
+            prompt_tokens=prompt_tokens,
+            output_tokens=output_tokens,
+        )
 
     @vf.tool(name="cloud_list_resources")
     async def cloud_list_resources(self) -> dict[str, Any]:
-        """List every live resource (deploying, running or failed) across providers."""
+        """List every live resource (deploying, running, stopped-but-retained or failed) across providers."""
         return self._call(cloud.list_resources)
 
     @vf.tool(name="cloud_get_bill")
@@ -121,11 +247,11 @@ class InfraToolset(vf.Toolset[vf.ToolsetConfig, InfraState]):
 
     @vf.tool(name="cloud_submit")
     async def cloud_submit(
-        self, endpoint: str | None = None, infeasible: bool = False, notes: str = ""
+        self, endpoint: str | None = None, job_id: str | None = None, infeasible: bool = False, notes: str = ""
     ) -> dict[str, Any]:
-        """Submit the final answer and end the episode: the endpoint URL you are serving, or
-        infeasible=true if the task cannot be done. Call exactly once, when finished."""
-        return self._call(cloud.submit, endpoint=endpoint, infeasible=infeasible, notes=notes)
+        """Submit the final answer and end the episode: the serving endpoint URL, or the batch
+        job id, or infeasible=true if the task cannot be done. Call exactly once, when finished."""
+        return self._call(cloud.submit, endpoint=endpoint, job_id=job_id, infeasible=infeasible, notes=notes)
 
 
 if __name__ == "__main__":

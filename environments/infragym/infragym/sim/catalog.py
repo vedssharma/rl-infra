@@ -12,7 +12,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
 
-CATALOG_VERSION = "2026-12-11.m0"
+CATALOG_VERSION = "2026-12-11.m1"
 
 Quantization = Literal["bf16", "fp8", "int4"]
 BYTES_PER_PARAM: dict[str, float] = {"bf16": 2.0, "fp8": 1.0, "int4": 0.5}
@@ -55,40 +55,44 @@ def normalize_gpu(name: str) -> str | None:
 
 
 class ServableModel(BaseModel):
+    """Enough architecture to size weights and the KV cache. Numbers from each model's config.json."""
+
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     id: str
     params_b: float
+    layers: int
+    kv_heads: int
+    head_dim: int
 
 
 MODELS: dict[str, ServableModel] = {
     m.id: m
     for m in (
-        ServableModel(id="Qwen/Qwen2.5-0.5B-Instruct", params_b=0.49),
-        ServableModel(id="Qwen/Qwen2.5-1.5B-Instruct", params_b=1.54),
-        ServableModel(id="Qwen/Qwen2.5-7B-Instruct", params_b=7.62),
-        ServableModel(id="Qwen/Qwen2.5-14B-Instruct", params_b=14.7),
-        ServableModel(id="Qwen/Qwen2.5-32B-Instruct", params_b=32.5),
-        ServableModel(id="Qwen/Qwen2.5-72B-Instruct", params_b=72.7),
-        ServableModel(id="meta-llama/Llama-3.1-8B-Instruct", params_b=8.03),
-        ServableModel(id="meta-llama/Llama-3.1-70B-Instruct", params_b=70.6),
-        ServableModel(id="mistralai/Mistral-7B-Instruct-v0.3", params_b=7.25),
+        ServableModel(id="Qwen/Qwen2.5-0.5B-Instruct", params_b=0.49, layers=24, kv_heads=2, head_dim=64),
+        ServableModel(id="Qwen/Qwen2.5-1.5B-Instruct", params_b=1.54, layers=28, kv_heads=2, head_dim=128),
+        ServableModel(id="Qwen/Qwen2.5-7B-Instruct", params_b=7.62, layers=28, kv_heads=4, head_dim=128),
+        ServableModel(id="Qwen/Qwen2.5-14B-Instruct", params_b=14.7, layers=48, kv_heads=8, head_dim=128),
+        ServableModel(id="Qwen/Qwen2.5-32B-Instruct", params_b=32.5, layers=64, kv_heads=8, head_dim=128),
+        ServableModel(id="Qwen/Qwen2.5-72B-Instruct", params_b=72.7, layers=80, kv_heads=8, head_dim=128),
+        ServableModel(id="meta-llama/Llama-3.1-8B-Instruct", params_b=8.03, layers=32, kv_heads=8, head_dim=128),
+        ServableModel(id="meta-llama/Llama-3.1-70B-Instruct", params_b=70.6, layers=80, kv_heads=8, head_dim=128),
+        ServableModel(id="mistralai/Mistral-7B-Instruct-v0.3", params_b=7.25, layers=32, kv_heads=8, head_dim=128),
     )
 }
-
-# Placeholder memory model until M1 adds KV-cache sizing: weights plus 15% activations and
-# fragmentation, plus 2 GB of runtime overhead.
-_ACTIVATION_OVERHEAD = 0.15
-_RUNTIME_OVERHEAD_GB = 2.0
 
 
 def weights_gb(model: ServableModel, quantization: Quantization) -> float:
     return model.params_b * BYTES_PER_PARAM[quantization]
 
 
-def required_mem_gb(model: ServableModel, quantization: Quantization) -> float:
-    return weights_gb(model, quantization) * (1 + _ACTIVATION_OVERHEAD) + _RUNTIME_OVERHEAD_GB
+def kv_gb_per_token(model: ServableModel) -> float:
+    """K and V, every layer, bf16. The KV cache stays bf16 whatever the weight quantization."""
+    return 2 * model.layers * model.kv_heads * model.head_dim * 2 / 1e9
 
 
-def fits(model: ServableModel, gpu: GPU, quantization: Quantization) -> bool:
-    return required_mem_gb(model, quantization) <= gpu.mem_gb
+# Daytona-like sandbox list prices, per hour (approximate public per-second rates x 3600; M3
+# checks them). A stopped sandbox keeps billing for its disk.
+DAYTONA_USD_PER_VCPU_HOUR = 0.0504
+DAYTONA_USD_PER_GIB_RAM_HOUR = 0.0162
+DAYTONA_USD_PER_GIB_DISK_HOUR = 0.000108

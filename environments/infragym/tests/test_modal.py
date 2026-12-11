@@ -21,7 +21,7 @@ def test_oom_fails_and_is_not_billed_but_still_exists():
     cloud.wait(world, seconds=1800)
     assert r.accrued_usd == 0.0
     assert [x["id"] for x in cloud.list_resources(world)["resources"]] == [r.id], "failed apps linger until stopped"
-    modal.stop_app(world, app="big")
+    modal.stop(world, app="big")
     assert cloud.list_resources(world)["resources"] == []
 
 
@@ -48,7 +48,7 @@ def test_names_are_unique_among_live_apps_and_reusable_after_stop():
     with pytest.raises(CloudError) as e:
         modal.deploy(world, app_name="a", model="Qwen/Qwen2.5-7B-Instruct", gpu="A10")
     assert e.value.code == "already_exists"
-    modal.stop_app(world, app="a")
+    modal.stop(world, app="a")
     modal.deploy(world, app_name="a", model="Qwen/Qwen2.5-7B-Instruct", gpu="A10")
 
 
@@ -56,11 +56,11 @@ def test_image_cache_skips_the_build():
     world = World.create(1)
     t0 = world.now_s
     modal.deploy(world, app_name="a", model="Qwen/Qwen2.5-7B-Instruct", gpu="A10")
-    first = (world.find("a").ready_at_s or 0) - t0
-    modal.stop_app(world, app="a")
+    first = world.find("a").transitions[0].at_s - t0
+    modal.stop(world, app="a")
     t1 = world.now_s
     modal.deploy(world, app_name="a", model="Qwen/Qwen2.5-7B-Instruct", gpu="L4")
-    second = (world.find("a").ready_at_s or 0) - t1
+    second = world.find("a").transitions[0].at_s - t1
     assert first > 120 > second
 
 
