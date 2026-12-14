@@ -1,0 +1,4 @@
+# Overlay for the held-out families (PLAN.md 3.3):  vf-run @ configs/eval-<model>.toml @ configs/heldout.toml
+[env.taskset]
+families = ["serve_burst", "remediate"]
+num_tasks = 20  # 10 per family

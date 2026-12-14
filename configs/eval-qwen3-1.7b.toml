@@ -1,0 +1,37 @@
+# Base Qwen3-1.7B pass@8 on InfraGym (the M3 gate), served by scripts/serve_qwen_modal.py.
+#   uv run vf-run @ configs/eval-qwen3-1.7b.toml --client.base-url https://<modal-url>/v1 -o outputs/m3
+# Held-out families: add  @ configs/heldout.toml
+model = "Qwen/Qwen3-1.7B"
+num_rollouts = 8
+max_concurrent = 64
+
+[client]
+api_key_var = "INFRAGYM_VLLM_KEY"
+
+# Qwen3 non-thinking mode, with the model card's recommended settings
+# (https://huggingface.co/Qwen/Qwen3-1.7B#best-practices).
+[sampling]
+temperature = 0.7
+top_p = 0.8
+top_k = 20
+min_p = 0.0
+chat_template_kwargs = { enable_thinking = false }
+
+[env.taskset]
+id = "infragym"
+split = "val"
+num_tasks = 60  # 10 per training family
+
+[env.agent]
+max_turns = 32
+max_total_tokens = 16384  # context length at the latest call (prompt + response)
+
+[env.agent.harness]
+id = "null"
+
+# The simulator runs in-process: no container needed for the agent program or the tool server.
+[env.agent.runtime]
+type = "subprocess"
+
+[env.taskset.task.tools.runtime]
+type = "subprocess"

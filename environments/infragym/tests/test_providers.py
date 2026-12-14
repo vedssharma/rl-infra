@@ -100,6 +100,29 @@ def test_batch_job_finishes_and_bills_from_container_start():
     assert not r.live
 
 
+def test_running_batch_job_reports_progress_and_eta():
+    """A slow job must look slow, not stuck: progress, rate and ETA while running, in view and logs."""
+    world = World.create(2)
+    job = run_job(world, containers=1, concurrency=4, num_prompts=5000)
+    until(world, job["id"], ResourceStatus.RUNNING, step=10)
+    assert modal.get(world, app=job["id"])["phase"] == "starting"
+    c = world.resources[job["id"]].config
+    assert isinstance(c, modal.ModalBatchConfig) and c.processing_start_s is not None and c.run_s
+    cloud.wait(world, seconds=c.processing_start_s - world.now_s + c.run_s / 4)
+    v = modal.get(world, app=job["id"])
+    assert v["phase"] == "processing" and 0 < v["prompts_done"] < 5000
+    assert 20 <= v["progress_pct"] <= 30
+    assert v["eta_s"] == pytest.approx(c.processing_start_s + c.run_s - world.now_s, abs=0.1)
+    assert v["prompts_per_s"] == pytest.approx(5000 / c.run_s, abs=0.01)
+    lines = modal.logs(world, app=job["id"])["lines"]
+    assert any("weights loaded" in line for line in lines)
+    assert f"{v['prompts_done']}/5000" in lines[-1] or "progress" in lines[-1]
+    until_done(world, job["id"])
+    done = modal.get(world, app=job["id"])
+    assert done["status"] == "succeeded" and done["prompts_done"] == 5000 and done["progress_pct"] == 100
+    assert "eta_s" not in done
+
+
 def test_more_containers_finish_sooner():
     finish = []
     for n in (1, 4):
@@ -240,3 +263,21 @@ def test_batch_job_checks_catch_late_and_wrong_jobs():
     world = spec.build_world()
     cloud.submit(world, job_id="job-nope")
     assert not verifier.verify(spec, world).correct
+
+
+def test_names_follow_the_providers_rules():
+    world = World.create(9)
+    a = modal.deploy(world, app_name="My_App.v2", model=QWEN7, gpu="L4")
+    assert a["endpoint"].endswith("--my-app-v2.modal.run")
+    with pytest.raises(CloudError) as e:
+        modal.deploy(world, app_name="my-app-v2", model=QWEN7, gpu="L4")  # same endpoint label
+    assert e.value.code == "already_exists"
+    with pytest.raises(CloudError):
+        modal.deploy(world, app_name="-bad", model=QWEN7, gpu="L4")
+    with pytest.raises(CloudError):
+        modal.deploy(world, app_name="x" * 65, model=QWEN7, gpu="L4")
+    daytona.create_sandbox(world, name="Eval_Box.1")
+    with pytest.raises(CloudError):
+        vercel.deploy_project(world, project="Front_End", framework="nextjs")
+    p = vercel.deploy_project(world, project="front_end.v2", framework="nextjs")
+    assert "front-end-v2-" in p["url"] or "front-end-v2-" in str(p)

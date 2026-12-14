@@ -35,7 +35,15 @@ from infragym.sim.world import (
     World,
 )
 
-_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
+_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+"""Modal's rule for app names: letters, digits, '.', '_' and '-', under 64 characters."""
+
+
+def url_label(name: str) -> str:
+    """The endpoint label for an app name, as Modal derives it: lowercase, other characters to '-'."""
+    return re.sub(r"[^a-z0-9-]", "-", name.lower())
+
+
 _API_LATENCY = (1.0, 3.0)
 BUILD_S = (120.0, 300.0)
 STARTUP_S = (15.0, 45.0)
@@ -69,6 +77,55 @@ def _status(r: Resource) -> str:
     return r.status.value
 
 
+def _batch_fraction(r: Resource, c: ModalBatchConfig, now_s: float) -> float:
+    if c.processing_start_s is None or not c.run_s:
+        return 0.0
+    end = r.terminated_at_s if r.terminated_at_s is not None and r.terminated_at_s <= now_s else now_s
+    return min(1.0, max(0.0, (end - c.processing_start_s) / c.run_s))
+
+
+def _batch_progress(r: Resource, c: ModalBatchConfig, now_s: float) -> dict[str, Any]:
+    """What a batch job reports about its progress: nothing until the weights are loaded."""
+    if c.processing_start_s is None or not c.run_s or now_s < c.processing_start_s:
+        return {"phase": "starting" if r.status is not ResourceStatus.TERMINATED else "ended", "prompts_done": 0}
+    frac = _batch_fraction(r, c, now_s)
+    out: dict[str, Any] = {
+        "phase": "processing" if r.status is ResourceStatus.RUNNING else "ended",
+        "prompts_done": int(frac * c.num_prompts),
+        "progress_pct": round(100 * frac, 1),
+        "prompts_per_s": round(c.num_prompts / c.run_s, 2),
+    }
+    if r.status is ResourceStatus.RUNNING:
+        out["eta_s"] = round(c.processing_start_s + c.run_s - now_s, 1)
+    return out
+
+
+def _batch_log_lines(r: Resource, c: ModalBatchConfig, now_s: float) -> list[str]:
+    if c.processing_start_s is None or not c.run_s or now_s < c.processing_start_s:
+        return []
+    rate = c.num_prompts / c.run_s
+    lines = [f"[t={c.processing_start_s:.0f}s] weights loaded; processing prompts at about {rate:.2f} prompts/s"]
+    if r.status is ResourceStatus.RUNNING:
+        done = int(_batch_fraction(r, c, now_s) * c.num_prompts)
+        lines.append(f"[t={now_s:.0f}s] progress: {done}/{c.num_prompts} prompts")
+    return lines
+
+
+def _log_time(line: str) -> float:
+    try:
+        return float(line[3 : line.index("s]")])
+    except ValueError:
+        return 0.0
+
+
+def _finetune_eta(r: Resource, c: ModalFinetuneConfig, now_s: float) -> dict[str, Any]:
+    """Time left while training runs, as a trainer's progress bar shows it (assumes no interruption)."""
+    if r.status is not ResourceStatus.RUNNING or c.train_start_s is None or now_s < c.train_start_s:
+        return {}
+    left = (1 - training.progress(c, now_s)) * c.compute_total_s
+    return {"eta_s": round(training.wall_s(left, c.checkpoint_every_minutes, c.checkpoint_s), 1)}
+
+
 def view(r: Resource, now_s: float) -> dict[str, Any]:
     c = r.config
     out: dict[str, Any] = {"id": r.id, "name": r.name, "kind": c.kind, "status": _status(r)}
@@ -90,6 +147,7 @@ def view(r: Resource, now_s: float) -> dict[str, Any]:
             "containers": c.containers,
             "concurrency": c.concurrency,
             "num_prompts": c.num_prompts,
+            **_batch_progress(r, c, now_s),
             "finished_at_s": round(r.terminated_at_s, 1) if r.succeeded and r.terminated_at_s is not None else None,
         }
     elif isinstance(c, ModalFinetuneConfig):
@@ -107,6 +165,7 @@ def view(r: Resource, now_s: float) -> dict[str, Any]:
             "resume_from": c.resume_from,
             "progress_pct": round(100 * training.progress(c, at), 1),
             "last_checkpoint_pct": round(100 * training.saved_progress(c, at), 1),
+            **_finetune_eta(r, c, now_s),
             "failure": c.outcome if ended and c.outcome in ("preempted", "timeout", "oom") else None,
             "finished_at_s": round(at, 1) if ended and c.outcome == "succeeded" else None,
         }
@@ -120,8 +179,12 @@ def view(r: Resource, now_s: float) -> dict[str, Any]:
 
 def _check_common(world: World, name: str, model: str, gpu: str, quantization: str) -> tuple[str, Quantization]:
     if not _NAME.match(name):
-        raise CloudError("invalid_argument", "names must be 1-40 chars of a-z, 0-9 and '-', starting alphanumeric")
-    if world.name_taken("modal", name):
+        raise CloudError(
+            "invalid_argument",
+            "names must be 1-64 characters of letters, digits, '.', '_' or '-', starting with a letter or digit",
+        )
+    taken = any(r.provider == "modal" and url_label(r.name) == url_label(name) for r in world.live_resources())
+    if world.name_taken("modal", name) or taken:
         raise CloudError(
             "already_exists", f"a live Modal app or job named {name!r} exists; stop it or pick another name"
         )
@@ -219,7 +282,7 @@ def deploy(
                 at_s=world.now_s + build_s + load_s,
                 to=ResourceStatus.RUNNING,
                 log=(
-                    f"ready, serving at https://{world.workspace}--{app_name}.modal.run; KV cache holds "
+                    f"ready, serving at https://{world.workspace}--{url_label(app_name)}.modal.run; KV cache holds "
                     f"{perf.kv_capacity_tokens(m, g, quant)} tokens (>= {c_eff} full-length sequences)"
                 ),
             )
@@ -239,7 +302,7 @@ def deploy(
                 ),
                 created_at_s=world.now_s,
                 fail_reason=oom,
-                endpoint=f"https://{world.workspace}--{app_name}.modal.run",
+                endpoint=f"https://{world.workspace}--{url_label(app_name)}.modal.run",
                 usd_per_hour=min_containers * g.modal_usd_per_hour,
                 transitions=[transition],
                 logs=[f"[t={world.now_s:.0f}s] deploy accepted: {model} ({quant}) on {gpu_key}", *lines],
@@ -281,7 +344,7 @@ def add_preexisting_app(
             ),
             created_at_s=world.now_s,
             ready_at_s=world.now_s,
-            endpoint=f"https://{world.workspace}--{app_name}.modal.run",
+            endpoint=f"https://{world.workspace}--{url_label(app_name)}.modal.run",
             usd_per_hour=min_containers * g.modal_usd_per_hour,
             preexisting=True,
             logs=[f"[t={world.now_s:.0f}s] running (deployed before this task)"],
@@ -354,6 +417,8 @@ def run_batch(
         build_s, load_s, oom, lines = _start(world, model, gpu_key, quant)
         g, m = GPUS[gpu_key], MODELS[model]
         start = world.now_s + build_s
+        processing_start_s: float | None = None
+        run_s: float | None = None
         if oom:
             transitions = [
                 Transition(at_s=start + OOM_FAIL_S, to=ResourceStatus.FAILED, log=f"container failed: {oom}")
@@ -361,6 +426,7 @@ def run_batch(
         else:
             w = perf.Workload(rps=1.0, prompt_tokens=prompt_tokens, output_tokens=output_tokens)
             run_s = num_prompts / (containers * perf.batch_throughput_rps(m, g, quant, concurrency, w))
+            processing_start_s = start + load_s
             transitions = [
                 Transition(
                     at_s=start, to=ResourceStatus.RUNNING, log=f"{containers} container(s) starting, loading weights"
@@ -387,6 +453,8 @@ def run_batch(
                     num_prompts=num_prompts,
                     prompt_tokens=prompt_tokens,
                     output_tokens=output_tokens,
+                    processing_start_s=processing_start_s,
+                    run_s=run_s,
                 ),
                 created_at_s=world.now_s,
                 fail_reason=oom,
@@ -439,7 +507,10 @@ def logs(world: World, *, app: str, tail: int = 20) -> dict[str, Any]:
     with world.action("modal.logs", {"app": app, "tail": tail}, (0.5, 1.5)) as event:
         r = world.find(app, "modal")
         event.resource_ids.append(r.id)
-        return {"ok": True, "id": r.id, "lines": r.logs[-max(1, min(tail, 200)) :]}
+        lines = list(r.logs)
+        if isinstance(r.config, ModalBatchConfig):
+            lines = sorted(lines + _batch_log_lines(r, r.config, world.now_s), key=_log_time)
+        return {"ok": True, "id": r.id, "lines": lines[-max(1, min(tail, 200)) :]}
 
 
 def quote(world: World, *, gpu: str, hours: float = 1.0) -> dict[str, Any]:

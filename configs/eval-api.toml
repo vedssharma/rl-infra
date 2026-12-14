@@ -1,0 +1,30 @@
+# Baseline eval of a strong API model on InfraGym through Prime Inference (PRIME_API_KEY).
+#   uv run vf-run @ configs/eval-api.toml -o outputs/m3
+# Held-out families: add  @ configs/heldout.toml
+model = "deepseek/deepseek-v4-flash"
+num_rollouts = 2
+max_concurrent = 32
+
+[env.taskset]
+id = "infragym"
+split = "val"
+num_tasks = 60  # 10 per training family
+
+[env.agent]
+# Generous: this baseline asks whether the tasks are solvable at all. A strong model spends
+# turns investigating (quotes, logs, load tests), and with 32 turns every smoke-test rollout ran out.
+max_turns = 100
+
+[env.agent.harness]
+id = "null"
+
+# The simulator runs in-process: no container needed for the agent program or the tool server.
+[env.agent.runtime]
+type = "subprocess"
+
+[env.taskset.task.tools.runtime]
+type = "subprocess"
+
+# A provider call that hangs would otherwise wait forever (the default read timeout is none).
+[client.timeout]
+read = 300

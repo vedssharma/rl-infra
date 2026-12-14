@@ -22,7 +22,7 @@ from infragym.sim.catalog import (
 from infragym.sim.providers import shell
 from infragym.sim.world import CloudError, DaytonaSandboxConfig, Resource, ResourceStatus, Transition, World
 
-_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
+_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _API_LATENCY = (0.5, 1.5)
 _START_S = (3.0, 12.0)
 LIMITS = {"cpu": (1, 16), "memory_gb": (1, 64), "disk_gb": (1, 100), "auto_stop_minutes": (0, 1440)}
@@ -94,7 +94,10 @@ def create_sandbox(
     sizes = {"cpu": cpu, "memory_gb": memory_gb, "disk_gb": disk_gb, "auto_stop_minutes": auto_stop_minutes}
     with world.action("daytona.create_sandbox", {"name": name, **sizes}, _API_LATENCY, faultable=True) as event:
         if not _NAME.match(name):
-            raise CloudError("invalid_argument", "name must be 1-40 chars of a-z, 0-9 and '-', starting alphanumeric")
+            raise CloudError(
+                "invalid_argument",
+                "name must be 1-64 characters of letters, digits, '.', '_' or '-', starting with a letter or digit",
+            )
         if world.name_taken("daytona", name):
             raise CloudError("already_exists", f"a sandbox named {name!r} exists")
         for key, (lo, hi) in LIMITS.items():

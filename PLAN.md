@@ -287,7 +287,7 @@ Times assume one person working steadily. Each milestone has a concrete exit che
 | M0 ✅ | 0.5 | Repo scaffold, World / clock / ledger, snapshot/restore, one provider (Modal-like) | determinism and snapshot tests pass |
 | M1 ✅ | 1.5 | Perf model, pricing, all three providers, toolset, `serve_slo` + `batch_job` families, oracle | oracle solves 100% of generated feasible tasks; `vf-validate` passes |
 | M2 ✅ | 1 | Verifier, three reward variants, remaining families, faults, adversarial tests | gold → 1.0, adversarial → 0; hack trajectories flagged |
-| M3 | 0.5 | Baselines: API model + base Qwen evals; optional real-Modal calibration of perf model (budget-capped) | base Qwen3-1.7B pass@8 in the 5–60% band (else curriculum/SFT) |
+| M3 ✅ | 0.5 | Baselines: API model + base Qwen evals; optional real-Modal calibration of perf model (budget-capped) | base Qwen3-1.7B pass@8 in the 5–60% band (else curriculum/SFT) |
 | M4 | 1 | prime-rl configs, one short pilot run per arm | rewards rise in the pilot; zero-variance-group fraction logged |
 | M5 | 2 | Full GRPO sweep A0–A3 × 3 seeds, 1.7B (+ a 4B check) | RQ1/RQ2 results with CIs and hack analysis |
 | M6 | 1 | Read SignalBench closely; prefix collection; MC value labels + noise ceiling | split-half reliability ≥ 0.8 on the calibration subset |
@@ -303,6 +303,31 @@ Times assume one person working steadily. Each milestone has a concrete exit che
 - `serve_burst`: a fluid model of a burst arriving at warm containers while new ones cold-start. Delayed requests wait uniformly up to the cold-start backlog, and p95 comes from the mixture. Generation keeps only 10% of the drawn tasks where scaling to zero is optimal, so about three quarters of tasks need warm containers.
 - `finetune_job`: throughput from 6N (full) or 4N (LoRA) FLOPs per token at 35% MFU, with QLoRA 1.3× slower. GPU memory decides whether a method fits. Jobs have a timeout (default 60 min) and can be preempted; only checkpointed progress survives, through `resume_from`. Deadlines are set relative to the single-GPU plan, so some tasks need multi-GPU runs, and about one in five gold runs has to resume after a preemption.
 - `sandbox_eval`: a small simulated shell in Daytona sandboxes. A full suite runs longer than one exec call (600 s max), so it must run in the background and be polled. Auto-stop counts API activity on the sandbox, not running processes, so a run nobody checks on gets killed. `--limit` gives a different score. The verifier requires the right number *and* a completed, unlimited run of the suite in the world, so guessing or copying a number scores 0.
+
+**M3 status (2026-12-12): baselines done, exit check failed.** Details in `docs/m3-baselines.md`.
+- Qwen3-1.7B (non-thinking, vLLM on Modal) scores pass@8 = 0/59 on the training families and 0/20 on the
+  held-out ones. 55% of its tool calls fail, mostly malformed `cloud_submit` calls and invalid names.
+- DeepSeek V4 Flash scores pass@1 0.28 and pass@2 0.38 (23/60 tasks), so the tasks are solvable.
+- `remediate` is saturated for DeepSeek (10/10); `serve_burst` is hard (0.10).
+- Real-Modal calibration was skipped.
+
+Fixes made along the way:
+- Batch jobs now report progress and ETA while they run.
+- App and project names follow the providers' real naming rules.
+- The sandbox shell supports pipes, redirects and `--help`.
+
+Decision needed before M4: SFT warm start on oracle trajectories, a difficulty curriculum, a Qwen3-4B
+check, or a simpler submit interface (see the doc).
+
+**M4 prep (2026-12-12): SFT warm start done.** Details in `docs/m4-sft-warmstart.md`.
+- Gold solutions were recorded as observable tool-call transcripts, replayed through `vf-run`, and used to
+  fine-tune Qwen3-1.7B on 1,194 transcripts (3 epochs on an H100).
+- Training families: pass@1 0.46 and pass@8 0.80, up from 0; failed calls 2%. 62% of groups have mixed outcomes.
+- Held-out families: 0/20 (`remediate` runs the memorized deploy routine).
+- That overshot the gate band, so a weaker start was chosen: `sft-weak-s16` (16 steps, about 256 transcripts).
+  It scores pass@1 0.15 and pass@8 0.37 on the training families, inside the band, and 2/20 held out.
+  - Under outcome reward, 65% of GRPO groups are constant (almost all all-fail); under `partial_gated`, 10% are.
+  - **M4 starts from `sft-weak-s16`, identical for all arms.**
 
 About 11 weeks in total. M0–M2 is the critical path: a buggy simulator or verifier invalidates everything after it.
 

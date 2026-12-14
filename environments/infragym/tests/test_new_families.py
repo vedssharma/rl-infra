@@ -288,7 +288,30 @@ def test_shell_basics():
     assert "eval.py" in sh("ls x-evals")["output"]
     assert "core: 1000 items" in sh("cat x-evals/README.md")["output"]
     assert sh("cd nowhere && ls")["exit_code"] == 1
-    assert sh("echo a | wc")["exit_code"] == 2
+    assert sh("echo a b | wc -w")["output"] == "2\n"
+    assert sh("cat <<EOF")["exit_code"] == 2
+
+
+def test_shell_lists_pipes_and_redirects():
+    _, sh = box()
+    installed(sh)
+    assert sh("cat x-evals/README.md | grep -i 'core:' | head -n 1")["output"].startswith("  core: 1000 items")
+    assert sh("ls nowhere; echo after")["output"].endswith("after\n")
+    assert sh("ls nowhere 2>/dev/null || echo fallback")["output"].endswith("fallback\n")
+    assert sh("echo one > a.txt && echo two >> a.txt && cat a.txt")["output"] == "one\ntwo\n"
+    assert sh("echo hidden > /dev/null")["output"] == ""
+    assert sh("find x-evals -name '*.py'")["output"] == "/home/daytona/x-evals/eval.py\n"
+    assert sh("which python3 git")["exit_code"] == 0 and sh("which docker")["exit_code"] == 1
+    assert sh("tail -2 x-evals/requirements.txt")["output"] == "evalkit==2.3.1\nnumpy\n"
+
+
+def test_eval_help_and_interpreter_flags():
+    _, sh = box()
+    installed(sh)
+    help_text = sh("cd x-evals && python eval.py --help")["output"]
+    assert "--workers N" in help_text and "1 GB of RAM" in help_text
+    assert "only scripts" in sh("python -c 'import evalkit'")["output"]
+    assert sh("python3 --version")["output"].startswith("Python 3")
 
 
 def test_eval_needs_setup_and_a_known_suite():
