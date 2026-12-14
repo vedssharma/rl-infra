@@ -1,0 +1,28 @@
+# Replay recorded gold solutions through the environment to make SFT data (scripts/make_sft_data.py).
+#   uv run python scripts/replay_server.py gold.jsonl --port 8765 &
+#   REPLAY_KEY=x uv run vf-run @ configs/sft-gold.toml -o outputs/sft-gold
+# num_tasks must match the `scripts` step; the task order is the same.
+model = "replay"
+num_rollouts = 1
+max_concurrent = 32
+
+[client]
+base_url = "http://127.0.0.1:8765/v1"
+api_key_var = "REPLAY_KEY"
+
+[env.taskset]
+id = "infragym"
+split = "train"
+num_tasks = 1200  # 200 per training family
+
+[env.agent]
+max_turns = 40  # the longest gold transcript is 30 turns
+
+[env.agent.harness]
+id = "null"
+
+[env.agent.runtime]
+type = "subprocess"
+
+[env.taskset.task.tools.runtime]
+type = "subprocess"

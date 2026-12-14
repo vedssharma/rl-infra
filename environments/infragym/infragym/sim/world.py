@@ -111,6 +111,10 @@ class ModalBatchConfig(BaseModel):
     num_prompts: int
     prompt_tokens: int
     output_tokens: int
+    processing_start_s: float | None = None
+    """When the weights are loaded and prompts start being processed (None if it never starts)."""
+    run_s: float | None = None
+    """Seconds to process every prompt once started."""
 
 
 FinetuneMethod = Literal["lora", "qlora", "full"]

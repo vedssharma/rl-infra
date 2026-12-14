@@ -34,7 +34,11 @@ Status: **M2 done** (verifier, rewards, faults, all families). Next: M3 baseline
 - **Rewards** (`rewards.py`): `outcome`, `partial` and `partial_gated`, plus hack flags. Choose the
   training reward with `--taskset.task.reward`; all of them are logged as metrics.
 - **Families by default** are the training ones (`taskset.TRAIN_FAMILIES`). Evaluate transfer on
-  `HELD_OUT_FAMILIES` with `--taskset.families '["serve_burst","remediate"]'`.
+  `HELD_OUT_FAMILIES` by stacking the overlay config: `vf-run @ configs/eval-api.toml @ configs/heldout.toml`
+  (`vf-run` doesn't parse a list passed as a CLI flag).
+- **Baselines** (M3): `configs/eval-api.toml` (DeepSeek V4 Flash on Prime Inference) and
+  `configs/eval-qwen3-1.7b.toml` (vLLM, served by `scripts/serve_qwen_modal.py`). Summarize runs with
+  `scripts/eval_report.py`. Results are in `docs/m3-baselines.md`.
 
 ```bash
 uv run pytest environments/infragym -q

@@ -13,7 +13,14 @@ from typing import Any
 
 from infragym.sim.world import CloudError, Resource, ResourceStatus, Transition, VercelProjectConfig, World
 
-_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
+_NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,99}$")
+"""Vercel's rule for project names: lowercase, up to 100 characters of letters, digits, '.', '_', '-'."""
+
+
+def _label(project: str) -> str:
+    return re.sub(r"[^a-z0-9-]", "-", project)
+
+
 _ENV_KEY = re.compile(r"^[A-Z_][A-Z0-9_]{0,63}$")
 _API_LATENCY = (0.5, 1.5)
 _BUILD_S = (30.0, 90.0)
@@ -66,7 +73,8 @@ def deploy_project(
     ) as event:
         if not _NAME.match(project):
             raise CloudError(
-                "invalid_argument", "project must be 1-40 chars of a-z, 0-9 and '-', starting alphanumeric"
+                "invalid_argument",
+                "project names must be lowercase, up to 100 characters of letters, digits, '.', '_' or '-'",
             )
         if world.name_taken("vercel", project):
             raise CloudError("already_exists", f"project {project!r} exists; use redeploy")
@@ -81,7 +89,7 @@ def deploy_project(
             status=ResourceStatus.DEPLOYING,
             config=VercelProjectConfig(framework=framework, env=env, pending_env=dict(env)),
             created_at_s=world.now_s,
-            endpoint=f"https://{project}-{slug}.vercel.app",
+            endpoint=f"https://{_label(project)}-{slug}.vercel.app",
             logs=[f"[t={world.now_s:.0f}s] building {framework} project"],
         )
         _schedule_build(world, r)
@@ -101,7 +109,7 @@ def add_preexisting_project(world: World, *, project: str, framework: str, env: 
             config=VercelProjectConfig(framework=framework, env=dict(env), pending_env=dict(env)),
             created_at_s=world.now_s,
             ready_at_s=world.now_s,
-            endpoint=f"https://{project}-{world.token('vercel/slug', 6)}.vercel.app",
+            endpoint=f"https://{_label(project)}-{world.token('vercel/slug', 6)}.vercel.app",
             preexisting=True,
             logs=[f"[t={world.now_s:.0f}s] live (deployed before this task)"],
         )
