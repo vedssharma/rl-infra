@@ -2,7 +2,7 @@
 name = "infragym"
 version = "0.1.0"
 description = "Cloud and infra tasks against a deterministic simulated cloud, with a deterministic verifier"
-requires-python = ">=3.13"
+requires-python = ">=3.12"
 dependencies = ["verifiers>=0.5.1,<0.6", "pydantic>=2.8"]
 
 [build-system]

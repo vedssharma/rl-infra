@@ -1,0 +1,13 @@
+# Smoke test overlay: a few small steps to prove the stack end to end (M4 gate before pilots).
+#   rl @ configs/rl/base.toml @ configs/rl/a0-outcome.toml @ configs/rl/smoke.toml
+max_steps = 3
+
+[orchestrator]
+batch_size = 64  # 8 tasks x 8
+
+[orchestrator.eval]
+interval = 3
+
+[orchestrator.eval.select]  # a mixed sample of families
+shuffle = true
+limit = 12

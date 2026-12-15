@@ -22,7 +22,7 @@ id = "null"
 [env.agent.runtime]
 type = "subprocess"
 
-[env.taskset.task.tools.runtime]
+[env.taskset.tools.runtime]
 type = "subprocess"
 
 # A provider call that hangs would otherwise wait forever (the default read timeout is none).

@@ -33,5 +33,5 @@ id = "null"
 [env.agent.runtime]
 type = "subprocess"
 
-[env.taskset.task.tools.runtime]
+[env.taskset.tools.runtime]
 type = "subprocess"

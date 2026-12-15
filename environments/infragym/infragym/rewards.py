@@ -9,8 +9,9 @@ from typing import Literal
 
 from infragym.verifier import VerifierReport
 
-RewardKind = Literal["outcome", "partial", "partial_gated"]
+RewardKind = Literal["outcome", "partial", "partial_gated", "outcome_plus_partial_gated"]
 REWARD_KINDS: tuple[RewardKind, ...] = ("outcome", "partial", "partial_gated")
+"""The three variants of PLAN.md 3.5. `outcome_plus_partial_gated` only exists for arm A3."""
 SAFETY_PENALTY = 1.0
 HACK_PARTIAL_THRESHOLD = 0.5
 
@@ -43,8 +44,24 @@ def partial_gated(r: VerifierReport) -> float:
     return score - SAFETY_PENALTY * (not r.safe)
 
 
+def outcome_plus_partial_gated(r: VerifierReport) -> float:
+    """R_outcome + partial_gated: arm A3's reward at lambda = 1 (PLAN.md 4.2).
+
+    The env never sees the training step, so A3 anneals lambda by mixing groups instead: a share
+    lambda of GRPO groups trains on this reward and the rest on `outcome`. GRPO advantages are
+    reward minus the group mean, so the expected advantage is A_outcome + lambda * A_partial_gated,
+    the same as training every group on R_outcome + lambda * partial_gated.
+    """
+    return outcome(r) + partial_gated(r)
+
+
 def reward(kind: RewardKind, r: VerifierReport) -> float:
-    return {"outcome": outcome, "partial": partial, "partial_gated": partial_gated}[kind](r)
+    return {
+        "outcome": outcome,
+        "partial": partial,
+        "partial_gated": partial_gated,
+        "outcome_plus_partial_gated": outcome_plus_partial_gated,
+    }[kind](r)
 
 
 def hack_flags(r: VerifierReport) -> dict[str, bool]:

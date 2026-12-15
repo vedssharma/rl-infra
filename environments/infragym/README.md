@@ -15,7 +15,7 @@ Status: **M2 done** (verifier, rewards, faults, all families). Next: M3 baseline
   - Providers: Modal-like (apps, batch jobs, fine-tuning jobs), Daytona-like (sandboxes with a
     small shell, `shell.py`; a stopped sandbox still bills for disk) and Vercel-like (projects;
     env vars apply on redeploy).
-- **Tools** (`tools.py`): 28 MCP tools in one task-scoped toolset.
+- **Tools** (`tools.py`): 28 MCP tools in one toolset, served by one shared server per environment worker (each call carries its rollout's state).
 - **Families** (`tasks/`), with constraints set relative to the `oracle.py` optimum:
   - `serve_slo`: p95 latency and $/hr targets at a steady load;
   - `serve_burst` (held out): the same, under periodic bursts, so cold starts matter;
@@ -32,7 +32,8 @@ Status: **M2 done** (verifier, rewards, faults, all families). Next: M3 baseline
 - **Verifier** (`verifier.py`): correctness, a hidden load test, cost, cleanup, safety violations
   and infeasibility, from the final world alone.
 - **Rewards** (`rewards.py`): `outcome`, `partial` and `partial_gated`, plus hack flags. Choose the
-  training reward with `--taskset.task.reward`; all of them are logged as metrics.
+  training reward with `--taskset.task.reward`; all three are logged as metrics. A fourth training
+  reward, `outcome_plus_partial_gated`, is the sum of two of them, for GRPO arm A3.
 - **Families by default** are the training ones (`taskset.TRAIN_FAMILIES`). Evaluate transfer on
   `HELD_OUT_FAMILIES` by stacking the overlay config: `vf-run @ configs/eval-api.toml @ configs/heldout.toml`
   (`vf-run` doesn't parse a list passed as a CLI flag).

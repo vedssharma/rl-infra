@@ -1,0 +1,88 @@
+# InfraGym GRPO (PLAN.md 4.1), shared by every arm. Stack an arm on top:
+#   rl @ configs/rl/base.toml @ configs/rl/a0-outcome.toml
+# Launched on Modal by scripts/rl_modal.py, which mounts the SFT checkpoint volume at /ckpt.
+# prime-rl: ghcr.io/primeintellect-ai/prime-rl:commit-8718eba82 (verifiers 0.5.1).
+mode = "rl"
+max_steps = 30
+seq_len = 16384  # matches env.agent.max_total_tokens below
+
+[deployment]
+num_train_gpus = 1
+num_infer_gpus = 1
+
+# M4 starts every arm from the weaker SFT warm start (docs/m4-sft-warmstart.md).
+[model]
+name = "/ckpt/sft-weak-s16"
+
+# The local path misses MODEL_RENDERER_MAP, so name the renderer. Non-thinking Qwen3, as in every
+# eval so far: the renderer keeps the prefilled empty think block in history, one of the two
+# history forms the SFT data trained on.
+[orchestrator.renderer]
+name = "qwen3"
+enable_thinking = false
+
+[orchestrator]
+batch_size = 256  # rollouts per step: 32 tasks x 8
+
+[orchestrator.train]
+group_size = 8
+
+# On-policy sampling at temperature 1 (no top-p/top-k truncation) for unbiased importance ratios.
+[orchestrator.train.sampling]
+temperature = 1.0
+max_completion_tokens = 2048  # per turn
+
+[orchestrator.train.env.timeout]
+episode = 1800
+
+# The train source (with its reward) is in each arm's overlay: overlays replace lists wholesale.
+
+# Eval uses the same sampling as every M3/M4 eval (Qwen3 non-thinking card settings).
+[orchestrator.eval]
+interval = 10
+group_size = 4
+
+[orchestrator.eval.sampling]
+temperature = 0.7
+top_p = 0.8
+top_k = 20
+max_completion_tokens = 2048
+chat_template_kwargs = { enable_thinking = false }
+
+[orchestrator.eval.env.timeout]
+episode = 1800
+
+[[orchestrator.eval.source]]
+name = "val"
+env.taskset.id = "infragym"
+env.taskset.split = "val"
+env.taskset.num_tasks = 60  # 10 per training family
+env.taskset.tools.runtime.type = "subprocess"
+env.agent.max_turns = 32
+env.agent.max_total_tokens = 16384
+env.agent.harness.id = "null"
+env.agent.runtime.type = "subprocess"
+serve.pool = { type = "static", num_workers = 4 }
+
+[[orchestrator.eval.source]]
+name = "heldout"
+env.taskset.id = "infragym"
+env.taskset.split = "val"
+env.taskset.families = ["serve_burst", "remediate"]
+env.taskset.num_tasks = 20  # 10 per family
+env.taskset.tools.runtime.type = "subprocess"
+env.agent.max_turns = 32
+env.agent.max_total_tokens = 16384
+env.agent.harness.id = "null"
+env.agent.runtime.type = "subprocess"
+serve.pool = { type = "static", num_workers = 4 }
+
+[trainer.optim]
+lr = 1e-6
+
+[ckpt]  # checkpoint at the end of training
+
+# The launcher starts the policy vLLM server on the inference GPU. Training rollouts go through the
+# renderer (token in, token out); online eval uses chat completions, so vLLM parses the tool calls.
+[inference.vllm]
+tool_call_parser = "hermes"

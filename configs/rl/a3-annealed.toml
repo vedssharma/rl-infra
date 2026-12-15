@@ -1,0 +1,42 @@
+# Arm A3, outcome reward plus annealed partial credit: R_outcome + lambda * partial_gated, with lambda
+# going linearly from 1 at step 1 to 0 at the last step (PLAN.md 4.2).
+# Arms differ only in the training reward. Every arm logs all reward variants as metrics,
+# and eval always reports the outcome reward.
+#   rl @ configs/rl/base.toml @ configs/rl/a3-annealed.toml
+#
+# The env never sees the training step, so lambda is the share of GRPO groups drawn from the blend
+# source (R_outcome + partial_gated); the rest train on R_outcome. In expectation that is the
+# lambda-weighted reward. scripts/anneal.py moves the two live `ratio`s through the orchestrator's
+# control API each step; scripts/rl_modal.py runs it beside the run. The ratios below are step 1's.
+
+[orchestrator.control]  # the control API on port 8041, for scripts/anneal.py
+
+[[orchestrator.train.source]]
+name = "infragym-train"
+ratio = 1e-6  # lambda = 1: off at step 1 (prime-rl needs ratio > 0)
+env.taskset.id = "infragym"
+env.taskset.split = "train"
+env.taskset.num_tasks = 1200
+env.taskset.task.reward = "outcome"
+env.taskset.tools.runtime.type = "subprocess"
+env.agent.max_turns = 32
+env.agent.max_total_tokens = 16384
+env.agent.harness.id = "null"
+env.agent.runtime.type = "subprocess"
+# Both sources keep the other arms' 16 env workers: each carries the whole load at one end of the
+# schedule, and idle workers cost almost nothing.
+serve.pool = { type = "static", num_workers = 16 }
+
+[[orchestrator.train.source]]
+name = "infragym-train-blend"
+ratio = 1.0
+env.taskset.id = "infragym"
+env.taskset.split = "train"
+env.taskset.num_tasks = 1200
+env.taskset.task.reward = "outcome_plus_partial_gated"
+env.taskset.tools.runtime.type = "subprocess"
+env.agent.max_turns = 32
+env.agent.max_total_tokens = 16384
+env.agent.harness.id = "null"
+env.agent.runtime.type = "subprocess"
+serve.pool = { type = "static", num_workers = 16 }

@@ -34,19 +34,15 @@ class InfraTaskData(vf.TaskData):
 
 
 class InfraTaskConfig(vf.TaskConfig):
-    tools: vf.ToolsetConfig = vf.ToolsetConfig()
     reward: RewardKind = "outcome"
-    """Which reward variant trains: outcome, partial (linear) or partial_gated. All are logged as metrics."""
+    """Which reward trains: outcome, partial (linear), partial_gated, or outcome_plus_partial_gated (arm A3).
+    The three variants are logged as metrics whichever trains."""
 
 
 REPORT_KEY = "verifier_report"
 
 
 class InfraTask(vf.Task[InfraTaskData, InfraState, InfraTaskConfig]):
-    @classmethod
-    def toolsets(cls, config: InfraTaskConfig) -> list[vf.Toolset[Any, Any]]:
-        return [InfraToolset(config.tools)]
-
     async def setup(self, trace: vf.Trace, runtime: vf.Runtime) -> None:
         cast(InfraState, trace.state).world = self.data.spec.build_world()
 
@@ -204,10 +200,16 @@ class InfraGymConfig(vf.TasksetConfig):
     """Task families, interleaved: task i comes from families[i % len(families)]."""
     num_tasks: int = Field(default=64, ge=1)
     task: InfraTaskConfig = InfraTaskConfig()  # pyright: ignore[reportIncompatibleVariableOverride]
+    tools: vf.SharedToolsetConfig = vf.SharedToolsetConfig()
+    """The tool server, shared by all rollouts of an environment worker (see `tools.py`)."""
 
 
 # verifiers' Task generics are invariant in State and Config, so pyright rejects any typed subclass here.
 class InfraGymTaskset(vf.Taskset[InfraTask, InfraGymConfig]):  # pyright: ignore[reportInvalidTypeArguments]
+    @classmethod
+    def toolsets(cls, config: InfraGymConfig) -> list[vf.Toolset[Any, Any]]:
+        return [InfraToolset(config.tools)]
+
     def load(self) -> list[InfraTask]:
         out = []
         families, split = self.config.families, self.config.split
