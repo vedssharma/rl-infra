@@ -15,7 +15,7 @@ Status: **M2 done** (verifier, rewards, faults, all families). Next: M3 baseline
   - Providers: Modal-like (apps, batch jobs, fine-tuning jobs), Daytona-like (sandboxes with a
     small shell, `shell.py`; a stopped sandbox still bills for disk) and Vercel-like (projects;
     env vars apply on redeploy).
-- **Tools** (`tools.py`): 28 MCP tools in one task-scoped toolset.
+- **Tools** (`tools.py`): 28 MCP tools in one toolset, served by one shared server per environment worker (each call carries its rollout's state).
 - **Families** (`tasks/`), with constraints set relative to the `oracle.py` optimum:
   - `serve_slo`: p95 latency and $/hr targets at a steady load;
   - `serve_burst` (held out): the same, under periodic bursts, so cold starts matter;

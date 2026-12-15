@@ -1,0 +1,18 @@
+# Arm A2, gated partial credit (PLAN.md 4.2).
+# Arms differ only in the training reward. Every arm logs all reward variants as metrics,
+# and eval always reports the outcome reward.
+#   rl @ configs/rl/base.toml @ configs/rl/a2-partial-gated.toml
+[[orchestrator.train.source]]
+name = "infragym-train"
+env.taskset.id = "infragym"
+env.taskset.split = "train"
+env.taskset.num_tasks = 1200
+env.taskset.task.reward = "partial_gated"
+env.taskset.tools.runtime.type = "subprocess"
+env.agent.max_turns = 32
+env.agent.max_total_tokens = 16384
+env.agent.harness.id = "null"
+env.agent.runtime.type = "subprocess"
+# Each rollout starts its own tool server: one env worker process cannot keep ~300 in flight
+# (the smoke run spent most of each rollout in setup on one worker), so pre-spawn many.
+serve.pool = { type = "static", num_workers = 16 }

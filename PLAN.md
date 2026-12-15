@@ -27,7 +27,7 @@ RQ4 is the open question that ties the project together. SignalBench evaluates s
 - **`~/infra-agent` (GPU Run Agent).** It has the provider interface (`quote / launch / status / logs / stop / list_active`), a pricing table (`gpu_agent/pricing.py`), a `FakeProvider`, and real Modal spikes. InfraGym's mocked providers should follow this interface and import or copy its price data, so the environment matches the agent you already have. A small "real mode" (M3) can use its Modal adapter to calibrate the simulator.
 - **verifiers 0.5.1 (v1)**. This repo pins `>=0.5.1,<0.6`; `~/prime-rl-project` is on 0.4.0. The parts this plan relies on:
   - `vf.Taskset` / `vf.Task` / `vf.TaskData` with `@vf.reward`, `@vf.metric`, `@vf.group_reward`.
-  - `vf.Toolset` with **task-scoped** servers (`setup_task`) and a typed `vf.State` that the tool server and host share. The mock cloud's ledger lives there, and reward functions read it from the trace.
+  - `vf.Toolset` (since M4 one **shared** server per env worker; each call carries its rollout's state) and a typed `vf.State` that the tool server and host share. The mock cloud's ledger lives there, and reward functions read it from the trace.
   - Harnesses (`bash`, `terminus_2`, `mini_swe_agent`, …) and the `harbor` taskset adapter for terminal tasks in Part B.
   - `prime-rl` for GRPO, configured through TOML like `~/prime-rl-project/rl.toml`.
 - Workspace rules (AGENTS.md): scaffold with `prime env init` (neither the installed prime CLI 0.20.2 nor verifiers 0.5.1 ships a scaffolder, so M0 wrote the package by hand in the same layout), use **v1 APIs only**, strict Pydantic models, implement `load()` instead of overriding `__init__`, avoid mutable module globals, and validate TOMLs before running them.
@@ -48,7 +48,7 @@ rl-infra/
         pricing.py                  # price tables (from infra-agent), versioned
         faults.py                   # injected failures: capacity, 429, cold start, image build fail
         providers/{modal,daytona,vercel}.py   # API facades over World
-      tools.py                      # vf.Toolset (task-scoped MCP tools)
+      tools.py                      # vf.Toolset (MCP tools, one shared server per env worker)
       tasks/
         schema.py                   # InfraTaskData, Constraints, Fault specs
         families/                   # one generator per task family
@@ -354,3 +354,13 @@ About 11 weeks in total. M0–M2 is the critical path: a buggy simulator or veri
 2. **Real-API calibration (M3):** spend about $20–50 of Modal credit to calibrate the perf model, or stay sim-only?
 3. **Second domain for Part B:** terminal tasks (via Harbor) as planned, or a general MCP tool-use suite instead?
 4. **Compute provider** for GRPO runs, and the overall budget cap.
+
+**M4 (2026-12-14): stack and smoke test done; pilots not run (budget capped at $15).** Details in `docs/m4-grpo-smoke.md`.
+- prime-rl (image `commit-8718eba82`) on one Modal 2× H100 container (`scripts/rl_modal.py`), with configs in `configs/rl/`
+  (base plus arms A0–A2; A3 annealing needs the live-config API and is not configured yet).
+- The 3-step A0 smoke test runs end to end with no errored episodes. Train reward is 0.19 at temperature 1.
+  45% of groups are zero-variance (all of them all-fail), so 55% carry signal.
+- Throughput was CPU-bound, because each rollout started its own tool server, so the inference GPU mostly waited.
+  The InfraGym toolset is now one shared server per env worker (`env.taskset.tools`). Gold replays give identical worlds at
+  any concurrency, and throughput went from about 43 to 125 train episodes/min, now limited by inference. A 30-step pilot
+  costs about $20 per arm. Smoke spend: about $8.

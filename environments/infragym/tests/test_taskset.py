@@ -63,7 +63,7 @@ def test_wrong_model_fails():
 
 
 async def test_toolset_returns_errors_as_results_and_records_them():
-    toolset = InfraToolset(vf.ToolsetConfig())
+    toolset = InfraToolset(vf.SharedToolsetConfig())
     state = InfraState(world=World.create(1))
     toolset._inert_state = state  # outside a live server, tools act on this state
     out = await toolset.modal_deploy(app_name="a", model="nope", gpu="A10")

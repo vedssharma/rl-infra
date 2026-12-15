@@ -1,11 +1,17 @@
 """The agent-facing MCP tools: thin wrappers over the simulator's provider facades.
 
-One task-scoped server per rollout. Each call pulls the rollout's `InfraState` from the host,
-mutates `state.world`, and pushes it back. Simulated API errors come back as
-`{"ok": false, "error": ...}` results instead of exceptions, because verifiers only pushes state
-after a tool returns: a raised error would drop the clock and event-log update for that call.
+One taskset-scoped (shared) server per environment worker, serving every rollout of that worker.
+Each call carries its rollout's state channel, so it pulls that rollout's `InfraState` from the
+host, mutates `state.world`, and pushes it back; concurrent calls from different rollouts see
+their own state (verifiers keeps it in a context variable). A server per rollout would cost a
+Python process start for every episode, which made GRPO rollouts CPU-bound (docs/m4-grpo-smoke.md).
+The tools hold no state of their own, so sharing the process changes nothing they compute.
 
-State sync is last-write-wins, so two tool calls running at once could lose an update. The
+Simulated API errors come back as `{"ok": false, "error": ...}` results instead of exceptions,
+because verifiers only pushes state after a tool returns: a raised error would drop the clock and
+event-log update for that call.
+
+Within one rollout, state sync is last-write-wins, so two tool calls running at once could lose an update. The
 built-in `null` and `bash` harnesses run a turn's tool calls one after another (verifiers 0.5.1,
 `harnesses/utils/core.py`), which is safe. Check before using a harness that runs them in
 parallel.
@@ -26,7 +32,7 @@ class InfraState(vf.State):
     world: World | None = None
 
 
-class InfraToolset(vf.Toolset[vf.ToolsetConfig, InfraState]):
+class InfraToolset(vf.Toolset[vf.SharedToolsetConfig, InfraState]):
     TOOL_PREFIX = None  # tool names already carry their provider: modal_deploy, cloud_wait, ...
 
     def _call(self, fn: Callable[..., dict[str, Any]], **kwargs: Any) -> dict[str, Any]:
