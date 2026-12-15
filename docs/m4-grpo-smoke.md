@@ -26,10 +26,11 @@ Changes needed along the way:
 - Online eval goes through vLLM chat completions, so it needs `tool_call_parser = "hermes"` and
   `enable_thinking = false`. Training rollouts go through the renderer and need neither.
 
-A3 (annealed partial credit) has no config yet. The env never sees the training step, so annealing
-λ needs prime-rl's live-config API: either shift `ratio` between an outcome source and a
-partial_gated source, or blend the two rewards in one source with λ set from outside. That decision
-is left for the pilots.
+A3 (annealed partial credit) was configured after these runs: two train sources whose live `ratio`s
+`scripts/anneal.py` moves through the orchestrator's control API, so λ is the share of groups trained
+on R_outcome + partial_gated (see PLAN.md, M4). Blending in one source with λ passed in the sampling
+args was ruled out: on the training path verifiers sends every sampling key to vLLM as a sampling
+parameter.
 
 ## Smoke results (arm A0, outcome reward, 3 steps × 64 rollouts)
 

@@ -35,7 +35,8 @@ class InfraTaskData(vf.TaskData):
 
 class InfraTaskConfig(vf.TaskConfig):
     reward: RewardKind = "outcome"
-    """Which reward variant trains: outcome, partial (linear) or partial_gated. All are logged as metrics."""
+    """Which reward trains: outcome, partial (linear), partial_gated, or outcome_plus_partial_gated (arm A3).
+    The three variants are logged as metrics whichever trains."""
 
 
 REPORT_KEY = "verifier_report"

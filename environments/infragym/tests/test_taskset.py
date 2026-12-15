@@ -81,7 +81,7 @@ def test_state_round_trips_through_json():
     assert InfraState.model_validate_json(state.model_dump_json()) == state
 
 
-@pytest.mark.parametrize("kind", ["outcome", "partial", "partial_gated"])
+@pytest.mark.parametrize("kind", ["outcome", "partial", "partial_gated", "outcome_plus_partial_gated"])
 async def test_the_configured_variant_is_the_reward_and_all_are_metrics(kind):
     """A no-op submit: outcome 0, linear partial 0.5, gated 0. Whichever trains, all three are logged."""
     from types import SimpleNamespace
@@ -96,6 +96,6 @@ async def test_the_configured_variant_is_the_reward_and_all_are_metrics(kind):
     await task.finalize(trace, runtime=None)  # type: ignore[arg-type]
     assert "verifier_report" in trace.info
     expected = {"outcome": 0.0, "partial": 0.5, "partial_gated": 0.0}
-    assert await task.reward(trace) == expected[kind]  # type: ignore[arg-type]
+    assert await task.reward(trace) == {**expected, "outcome_plus_partial_gated": 0.0}[kind]  # type: ignore[arg-type]
     assert [await getattr(task, k)(trace) for k in expected] == list(expected.values())
     assert await task.hack_noop_submit(trace) == 1.0  # type: ignore[arg-type]

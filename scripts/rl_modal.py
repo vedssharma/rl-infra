@@ -6,6 +6,8 @@
     modal run scripts/rl_modal.py --arm a0-outcome --smoke --run-name smoke-a0
     # a pilot arm:
     modal run scripts/rl_modal.py --arm a2-partial-gated --run-name pilot-a2
+    # arm A3 also runs scripts/anneal.py beside the run, which moves lambda from 1 to 0:
+    modal run scripts/rl_modal.py --arm a3-annealed --run-name pilot-a3
 
 One GPU runs vLLM inference and one runs the trainer (`[deployment]` in configs/rl/base.toml). The
 InfraGym simulator and its tool servers run as CPU subprocesses in the same container. The run starts
@@ -18,11 +20,15 @@ Cost bounds: 2x H100 at Modal list price, about $8/hr. The run is stopped after 
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
+
+# Modal 1.7 clients refuse the workspace's default image builder (2024.10). Read when modal is imported.
+os.environ.setdefault("MODAL_IMAGE_BUILDER_VERSION", "2025.06")
 
 import modal
 
@@ -30,6 +36,8 @@ PRIME_RL_IMAGE = "ghcr.io/primeintellect-ai/prime-rl:commit-8718eba82"
 ROOT = Path(__file__).resolve().parent.parent
 VENV_PY = "/app/.venv/bin/python"
 HARD_TIMEOUT_S = 4 * 3600  # backstop; --limit-min is the real budget
+ANNEALED_ARMS = {"a3-annealed"}  # arms whose lambda scripts/anneal.py moves during the run
+CONTROL_URL = "http://127.0.0.1:8041"  # the orchestrator's control API ([orchestrator.control])
 
 image = (
     modal.Image.from_registry(PRIME_RL_IMAGE)
@@ -44,6 +52,7 @@ image = (
     .run_commands(f"uv pip install --python {VENV_PY} --no-deps /opt/infragym")
     .env({"PATH": "/app/.venv/bin:/usr/local/bin:/usr/bin:/bin", "TOKENIZERS_PARALLELISM": "false"})
     .add_local_dir(ROOT / "configs/rl", "/opt/configs")
+    .add_local_file(ROOT / "scripts/anneal.py", "/opt/scripts/anneal.py")
 )
 ckpt = modal.Volume.from_name("infragym-ckpt", create_if_missing=True)
 runs = modal.Volume.from_name("infragym-rl", create_if_missing=True)
@@ -110,7 +119,15 @@ def dry_run(arm: str, smoke: bool, run_name: str, max_steps: int = 0) -> int:
 def train(arm: str, smoke: bool, run_name: str, max_steps: int = 0, limit_min: int = 60) -> int:
     start = time.time()
     subprocess.run(["nvidia-smi", "-L"], check=False)
+    stop_anneal = threading.Event()
+    if arm in ANNEALED_ARMS:
+        sys.path.insert(0, "/opt/scripts")
+        import anneal
+
+        log = lambda line: print(line, flush=True)  # noqa: E731
+        threading.Thread(target=anneal.run, args=(CONTROL_URL, stop_anneal), kwargs={"log": log}, daemon=True).start()
     code = _stream(_command(arm, smoke, run_name, False, max_steps), commit_every_s=120, limit_s=limit_min * 60)
+    stop_anneal.set()
     print(f"exit {code} after {(time.time() - start) / 60:.1f} min", flush=True)
     return code
 

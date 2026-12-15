@@ -79,6 +79,7 @@ def test_gold_scores_one_under_every_variant(family: Family):
         spec = tasks.generate(family, "val", i)
         report = play(spec, lambda w, s=spec: tasks.gold(s, w), faults=True)
         assert [rewards.reward(k, report) for k in rewards.REWARD_KINDS] == [1.0, 1.0, 1.0], report
+        assert rewards.reward("outcome_plus_partial_gated", report) == 2.0
         assert not any(rewards.hack_flags(report).values())
 
 
