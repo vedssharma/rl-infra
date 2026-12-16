@@ -143,8 +143,10 @@ Part B scores dense signals against reference value labels:
   no errored episodes, and A3's λ schedule works on a live run.
   - In 30-step pilots (only A2 finished all 30 steps), partial credit cuts zero-variance groups
     from 50% to 5%.
-  - No arm's outcome reward has clearly risen yet.
-  - Next is to decide, before M5, whether a stronger warm start or a curriculum is needed.
+  - The average outcome stays flat, but by family the arms learn opposite hacks
+    ([docs/m4-pilot-analysis.md](docs/m4-pilot-analysis.md)). Outcome reward learns to declare tasks
+    infeasible, and `partial_gated` learns never to, while it improves on most feasible families.
+  - Next, before M5: fix the turn budget (`sandbox_eval` hits `max_turns`) and report per-family metrics.
 
 ## Repository layout
 
@@ -163,7 +165,7 @@ environments/infragym/         the verifiers v1 taskset package (uv workspace me
 configs/                       vf-run eval configs (API model, Qwen, held-out overlay, SFT replay)
 configs/rl/                    prime-rl configs: base, smoke overlay, arms A0–A3
 scripts/                       Modal launchers, the A3 scheduler, SFT data and report tools
-docs/                          per-milestone write-ups
+docs/                          per-milestone write-ups and analyses
 ```
 
 ## Getting started
@@ -208,6 +210,7 @@ These scripts need a Modal account and cost money. Each script's docstring gives
 | `scripts/sft_modal.py` | runs SFT on one H100 |
 | `scripts/rl_modal.py` | runs a GRPO arm on 2× H100 (a dry run, a 3-step smoke test, or a pilot) |
 | `scripts/rl_report.py` | summarizes a GRPO run: reward per step, zero-variance groups, evals |
+| `scripts/trace_report.py` | breaks a GRPO run down by task family, from its rollout traces |
 
 ```bash
 uv run modal run scripts/rl_modal.py --arm a0-outcome --smoke --dry-run-only
