@@ -373,4 +373,12 @@ About 11 weeks in total. M0–M2 is the critical path: a buggy simulator or veri
   Updates apply from the step after next, so groups already in flight keep their old source for up to `max_staleness`
   steps. The two sources sample tasks separately, so A3's task order differs from the other arms'.
   Checked with tests against a fake control API, prime-rl's own live-config diff (only the two ratios change), and a
-  Modal dry run. The scheduler has not run against a live orchestrator.
+  Modal dry run.
+- **Budget (2026-12-15): cap raised from $15 to about $100** for the A3 smoke test and the four 30-step pilots (about
+  $85).
+- **Pilots (2026-12-15): partly done, about $75 of the $100 spent.** A2 ran all 30 steps; A0, A1 and A3 were
+  cancelled by Modal at steps 19, 15 and 21, with no checkpoints. No arm's training outcome rises clearly; partial
+  credit cuts zero-variance groups from 50% to 5%. Containers cost about $11/hr, not $8. See `docs/m4-grpo-smoke.md`.
+- **A3 smoke (2026-12-15): scheduler works on a live run** (`smoke-a3b`, 3 steps). It needed the run's admin token, which
+  `rl_modal.py` now sets. Both updates were applied at the intended steps, but the trained λ trails the schedule by
+  about 2 steps, because batches are filled from rollouts dispatched earlier. See `docs/m4-grpo-smoke.md`.

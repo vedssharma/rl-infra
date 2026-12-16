@@ -4,23 +4,24 @@
     modal run scripts/rl_modal.py --arm a0-outcome --smoke --dry-run-only
     # smoke test (3 small steps):
     modal run scripts/rl_modal.py --arm a0-outcome --smoke --run-name smoke-a0
-    # a pilot arm:
-    modal run scripts/rl_modal.py --arm a2-partial-gated --run-name pilot-a2
+    # a pilot arm (--detach keeps it running if the local client exits):
+    modal run --detach scripts/rl_modal.py --arm a2-partial-gated --run-name pilot-a2
     # arm A3 also runs scripts/anneal.py beside the run, which moves lambda from 1 to 0:
-    modal run scripts/rl_modal.py --arm a3-annealed --run-name pilot-a3
+    modal run --detach scripts/rl_modal.py --arm a3-annealed --run-name pilot-a3
 
 One GPU runs vLLM inference and one runs the trainer (`[deployment]` in configs/rl/base.toml). The
 InfraGym simulator and its tool servers run as CPU subprocesses in the same container. The run starts
 from the SFT checkpoint on the `infragym-ckpt` volume (/ckpt) and writes its run directory (logs,
 metrics, checkpoints) to the `infragym-rl` volume at /runs/<run-name>.
 
-Cost bounds: 2x H100 at Modal list price, about $8/hr. The run is stopped after --limit-min minutes
+Cost bounds: the container (2x H100, 32 CPUs, 128 GB) bills about $11/hr. The run is stopped after --limit-min minutes
 (60 by default) whatever state it is in, and Modal kills the container after 4 hours regardless.
 """
 
 from __future__ import annotations
 
 import os
+import secrets
 import subprocess
 import sys
 import threading
@@ -121,6 +122,9 @@ def train(arm: str, smoke: bool, run_name: str, max_steps: int = 0, limit_min: i
     subprocess.run(["nvidia-smi", "-L"], check=False)
     stop_anneal = threading.Event()
     if arm in ANNEALED_ARMS:
+        # prime-rl's launcher makes a random admin token when none is set and gives the
+        # orchestrator only its digest. Set our own so the scheduler can call the control API.
+        os.environ.setdefault("PRIME_RL_ADMIN_TOKEN", secrets.token_urlsafe(32))
         sys.path.insert(0, "/opt/scripts")
         import anneal
 

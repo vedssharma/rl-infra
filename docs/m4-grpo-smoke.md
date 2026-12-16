@@ -126,6 +126,55 @@ this size.
 original estimate. A larger batch keeps more requests in flight, so it may run a little faster per
 rollout.
 
+## A3 smoke (`smoke-a3b`, 2026-12-15, 3 steps × 64 rollouts)
+
+The budget cap was raised to about $100 for this run and the four 30-step pilots.
+
+- **Admin token.** The first try (`smoke-a3`, stopped during startup) got 401 from the control API.
+  When no `PRIME_RL_ADMIN_TOKEN` is set, prime-rl's launcher makes a random one and gives the
+  orchestrator only its digest, so a separate process cannot call the control API. `rl_modal.py` now sets the token
+  for annealed arms before it starts the run and the scheduler, and the launcher uses it.
+- **The schedule works.** Both updates were accepted and applied at the intended steps
+  (`Applied config revision 1 from step 2: … ratio: 1e-06 -> 0.5 …`, then revision 2 from step 3:
+  outcome 1.0, blend 1e-6), and new dispatches followed: at step 3, 112 of 168 in-flight rollouts
+  were from `infragym-train`.
+- **The trained λ lags the schedule by about 2 steps.** The orchestrator keeps 100–170 rollouts in
+  flight or buffered for each 64-rollout batch, and batches are filled from older dispatches. All
+  three smoke steps trained only on the blend source; the outcome rollouts were cancelled when the run ended.
+  In a 30-step pilot this shifts the ramp by about 2 steps, so the last steps still carry a little
+  partial credit. `rl_report.py` prints each source's share of trained groups per step, which is
+  the λ actually used.
+- 0/512 errored episodes, 0% zero-variance groups (partial credit separates every group), train
+  reward 0.61 → 0.35 → 0.66. 7.2 min in the container.
+
+## Pilots (2026-12-15, 30 steps × 256 rollouts, four arms in parallel)
+
+**First launch (`pilot-a0`…`pilot-a3`): lost.** The runs were tied to the local `modal run` clients,
+which died with the agent session after about 25 min (A0 at step 6, the others at 13–15). Relaunched
+with `modal run --detach`.
+
+**Second launch (`pilot-a0b`…`pilot-a3b`).** A2 finished all 30 steps in 55 min. A0, A1 and A3 got a
+Modal cancellation signal at 23:11:01 UTC, all in the same second, with no error in the runs. Not
+from the scripts; probably the workspace's credit running out or a stop from the dashboard. Checkpoints
+are only written at the end of training, so none can be resumed.
+
+| Arm | Steps | Zero-variance groups | Train outcome, first 5 → last 5 steps | Val outcome (step 0 → 10 → 20 → 30) |
+|---|---|---|---|---|
+| A0 outcome | 19 | 50% (602 all-fail, 11 all-pass) | 0.17 → 0.17 | 0.10 → 0.20 |
+| A1 partial | 15 | (report failed: traces index missing) | (reward 0.55 → 0.56, partial) | 0.11 → 0.18 |
+| A2 partial gated | 30 | 5% | 0.19 → 0.20 (0.21–0.29 at steps 28–30) | 0.14 → 0.16 → 0.20 → 0.21 |
+| A3 annealed | 21 | 42% outcome source, 5% blend | 0.19 → 0.18 | 0.16 → 0.15 |
+
+- **No arm's training outcome rises clearly** in 15–30 steps. Val rises a little in A0, A1 and A2, but val is
+  12 tasks, so differences of 0.05–0.1 are within noise. Heldout stays at 0.00–0.03.
+- **Partial credit removes zero-variance groups** (5% against 50% for A0), as designed, without raising
+  the outcome so far.
+- **A3:** by step 21 the outcome source was 31% of trained groups, against a schedule λ of about 0.31,
+  so the effective λ is about where the 2-step lag predicts.
+- 0 errored episodes in about 38,000 train rollouts.
+- **Cost:** a 2× H100 container with 32 CPUs and 128 GB of memory bills about $11/hr, not $8. The pilot
+  launches cost about $66 in total (Modal billing report).
+
 ## Cost
 
 Three smoke runs, 44 min of 2× H100 with 24–32 CPUs: about $8 at Modal list prices, plus image
