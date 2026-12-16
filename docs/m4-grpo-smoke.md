@@ -165,8 +165,9 @@ are only written at the end of training, so none can be resumed.
 | A2 partial gated | 30 | 5% | 0.19 → 0.20 (0.21–0.29 at steps 28–30) | 0.14 → 0.16 → 0.20 → 0.21 |
 | A3 annealed | 21 | 42% outcome source, 5% blend | 0.19 → 0.18 | 0.16 → 0.15 |
 
-- **No arm's training outcome rises clearly** in 15–30 steps. Val rises a little in A0, A1 and A2, but val is
-  12 tasks, so differences of 0.05–0.1 are within noise. Heldout stays at 0.00–0.03.
+- **No arm's average training outcome rises clearly** in 15–30 steps. Val is 60 tasks × 4 rollouts and
+  rises a little in A0, A1 and A2. Held-out stays at 0.00–0.03. The average hides opposite shifts by family:
+  A0 learns to declare tasks infeasible and A2 learns never to. See `docs/m4-pilot-analysis.md`.
 - **Partial credit removes zero-variance groups** (5% against 50% for A0), as designed, without raising
   the outcome so far.
 - **A3:** by step 21 the outcome source was 31% of trained groups, against a schedule λ of about 0.31,
