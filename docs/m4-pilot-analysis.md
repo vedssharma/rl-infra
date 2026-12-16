@@ -74,8 +74,14 @@ be per-family success, and infeasible-detection accuracy on both feasible and in
 1. **Keep the reward definitions.** They are the experimental variable, and the hacks they produce are what RQ2
    asks about. Do report per-family success, declaration rates on feasible and infeasible tasks, and
    infeasible-detection accuracy at every eval. `trace_report.py` gives all of them.
-2. **Fix the turn budget before the sweep**, because it confounds every arm. Either raise `max_turns`
-   (to 48, say, which costs longer rollouts) or train without `sandbox_eval` and keep it as an eval family.
+2. **Fix the turn budget before the sweep**, because it confounds every arm. **Done (2026-12-16):**
+   `max_turns` went from 32 to 48 for every train and eval source in `configs/rl/`. Rollouts that hit 32
+   turns used 140–310 tokens per turn (about 4.3k of that is the first prompt), so 48 turns of
+   `finetune_job` need about 19k tokens. `max_total_tokens` and the trainer's `seq_len` therefore went from 16,384
+   to 24,576; vLLM keeps the model's own 40,960 limit. Longer rollouts make each step slower, so expect
+   the run-length costs below to rise somewhat. This doesn't apply to the M3 baseline config
+   (`configs/eval-qwen3-1.7b.toml`, still 32 turns), so later evals with it aren't comparable to
+   training-time evals.
 3. **Run length:** the per-family shifts are clear by step 20–30, so 100–150 steps per run is probably enough.
    A2's 30 steps took 55 min, about $10 at about $11/hr. So 150 steps is about $50 per run, and A0–A3 × 3
    seeds is about $600, plus a 4B check. That is the top of PLAN.md's $200–600 range. At 100 steps it is

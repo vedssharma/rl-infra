@@ -146,7 +146,8 @@ Part B scores dense signals against reference value labels:
   - The average outcome stays flat, but by family the arms learn opposite hacks
     ([docs/m4-pilot-analysis.md](docs/m4-pilot-analysis.md)). Outcome reward learns to declare tasks
     infeasible, and `partial_gated` learns never to, while it improves on most feasible families.
-  - Next, before M5: fix the turn budget (`sandbox_eval` hits `max_turns`) and report per-family metrics.
+  - The turn limit is now 48, up from 32, with a 24,576-token context, because `sandbox_eval` hit the
+    old limit. Next, before M5: report per-family metrics and fix the sweep's budget.
 
 ## Repository layout
 

@@ -9,8 +9,8 @@ env.taskset.split = "train"
 env.taskset.num_tasks = 1200
 env.taskset.task.reward = "outcome"
 env.taskset.tools.runtime.type = "subprocess"
-env.agent.max_turns = 32
-env.agent.max_total_tokens = 16384
+env.agent.max_turns = 48
+env.agent.max_total_tokens = 24576
 env.agent.harness.id = "null"
 env.agent.runtime.type = "subprocess"
 # Each rollout starts its own tool server: one env worker process cannot keep ~300 in flight
