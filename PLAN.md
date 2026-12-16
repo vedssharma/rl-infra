@@ -383,8 +383,9 @@ About 11 weeks in total. M0–M2 is the critical path: a buggy simulator or veri
   declare tasks infeasible: `infeasible` success goes 0.44 → 0.71, and `serve_slo` declarations go 0.54 → 0.83. A2
   (`partial_gated`) learns never to declare: feasible families improve (`batch_job` 0.18 → 0.40, `finetune_job`
   0.18 → 0.31, val `batch_job` 0.45 → 0.72), and `infeasible` falls 0.42 → 0.12. `sandbox_eval` is capped by
-  `max_turns` (70–75% truncated). Before M5: fix the turn budget, report per-family and infeasible-detection
-  metrics, and plan 100–150 steps per run (about $400–600 for A0–A3 × 3 seeds). See `docs/m4-pilot-analysis.md`.
+  `max_turns` (70–75% truncated). Before M5: fix the turn budget (done 2026-12-16: 48 turns, 24,576 tokens),
+  report per-family and infeasible-detection metrics, and plan 100–150 steps per run (about $400–600 for A0–A3 ×
+  3 seeds). See `docs/m4-pilot-analysis.md`.
 - **A3 smoke (2026-12-15): scheduler works on a live run** (`smoke-a3b`, 3 steps). It needed the run's admin token, which
   `rl_modal.py` now sets. Both updates were applied at the intended steps, but the trained λ trails the schedule by
   about 2 steps, because batches are filled from rollouts dispatched earlier. See `docs/m4-grpo-smoke.md`.

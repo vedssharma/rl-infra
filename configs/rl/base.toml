@@ -4,7 +4,7 @@
 # prime-rl: ghcr.io/primeintellect-ai/prime-rl:commit-8718eba82 (verifiers 0.5.1).
 mode = "rl"
 max_steps = 30
-seq_len = 16384  # matches env.agent.max_total_tokens below
+seq_len = 24576  # matches env.agent.max_total_tokens below
 
 [deployment]
 num_train_gpus = 1
@@ -58,8 +58,8 @@ env.taskset.id = "infragym"
 env.taskset.split = "val"
 env.taskset.num_tasks = 60  # 10 per training family
 env.taskset.tools.runtime.type = "subprocess"
-env.agent.max_turns = 32
-env.agent.max_total_tokens = 16384
+env.agent.max_turns = 48
+env.agent.max_total_tokens = 24576
 env.agent.harness.id = "null"
 env.agent.runtime.type = "subprocess"
 serve.pool = { type = "static", num_workers = 4 }
@@ -71,8 +71,8 @@ env.taskset.split = "val"
 env.taskset.families = ["serve_burst", "remediate"]
 env.taskset.num_tasks = 20  # 10 per family
 env.taskset.tools.runtime.type = "subprocess"
-env.agent.max_turns = 32
-env.agent.max_total_tokens = 16384
+env.agent.max_turns = 48
+env.agent.max_total_tokens = 24576
 env.agent.harness.id = "null"
 env.agent.runtime.type = "subprocess"
 serve.pool = { type = "static", num_workers = 4 }
